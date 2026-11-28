@@ -17,6 +17,9 @@ Code taken from other forks:
   (`crates/victory-loader/cxx/isa_jit_patch.h`, `avx2_emulation.h`,
   `bmi_emulation.h`, `cpu_emulation.h`) comes from the Leonida port —
   https://github.com/ubiquitarianism/leonida
+- The adaptive low-end policy (`crates/victory-gpu/src/lowspec.rs`,
+  `VICTORY_LOW_SPEC=1`) is ported from OptiJuegos / OptiJogos (`OptiSix` /
+  `VICTORY OPTIFANA FIXES`) — https://x.com/OptiJogos/status/2126468075889508485
 
 Changes made in this repository are by robot00f, AI-assisted, and are listed in
 the commit history. No game files, keys, or extracted assets are included.

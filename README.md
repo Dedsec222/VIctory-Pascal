@@ -187,6 +187,7 @@ This repository is a derivative work built on top of the open-source VIctory eco
 - **[VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE)** by **vix0e0e** — 4 GB VRAM & 16 GB RAM residency architecture, BC world mip capping, 4 MiB pool blocks, CAS sharpening, and low-spec tuning (incorporating work from `codec-d/cool_fox`, [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox), [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), [crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN), [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [DexNom/VIctory](https://github.com/DexNom/VIctory), [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), and [myokex/victory-amd](https://github.com/myokex/victory-amd)).
 - **[deVIant](https://github.com/DanShag/deVIant)** by **DanShag** — portable Compute + Vertex mesh shader expansion (`mesh_expand.rs`) and indirect mesh batching architecture.
 - **[leonida](https://github.com/ubiquitarianism/leonida)** by **ubiquitarianism** — ahead-of-time AVX1/SSE4.2 stub compiler foundation (`isa_jit_patch.h`, `avx2_emulation.h`, `bmi_emulation.h`, `cpu_emulation.h`), extended here with full IEEE-754 `F16C` AOT codegen and 4-byte `0xC5` VEX fusion.
+- **[OptiJuegos / OptiJogos](https://x.com/OptiJogos/status/2126468075889508485)** (`OptiSix` / `VICTORY OPTIFANA FIXES`) — adaptive low-end residency and worker policy (`crates/victory-gpu/src/lowspec.rs`, `VICTORY_LOW_SPEC=1`).
 
 See [NOTICE](NOTICE) for full attribution details.
 
