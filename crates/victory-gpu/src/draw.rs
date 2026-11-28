@@ -2749,6 +2749,7 @@ impl State {
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let span = adaptive_texture_span(span, on_time as usize);
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -6107,4 +6108,54 @@ mod record_hash_tests {
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
     }
+
+    #[test]
+    fn adaptive_budget_preserves_disabled_and_caps_existing_budget() {
+        let fixed = std::time::Duration::from_millis(250);
+        assert_eq!(super::choose_texture_span(fixed, 3000, false, 8, 24, 2000), fixed);
+        assert_eq!(super::choose_texture_span(fixed, 2000, true, 8, 24, 2000), std::time::Duration::from_millis(8));
+        assert_eq!(super::choose_texture_span(fixed, 2001, true, 8, 24, 2000), std::time::Duration::from_millis(24));
+        let short = std::time::Duration::from_millis(4);
+        assert_eq!(super::choose_texture_span(short, 3000, true, 8, 24, 2000), short);
+    }
+}
+
+// Adapted from rodrion-vi 2789e16, GPL-3.0. Keep the fixed budget when off.
+#[cfg(windows)]
+fn adaptive_texture_span(fixed: std::time::Duration, due: usize) -> std::time::Duration {
+    static CONFIG: std::sync::OnceLock<(bool, u64, u64, usize)> = std::sync::OnceLock::new();
+    let (on, steady, load, threshold) = *CONFIG.get_or_init(|| {
+        let ms = |key, fallback| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(fallback)
+                .clamp(1, 1000)
+        };
+        (
+            std::env::var_os("VICTORY_TEXTURE_ADAPTIVE").is_some_and(|v| v == "1"),
+            ms("VICTORY_TEXTURE_ADAPTIVE_STEADY_MS", 8),
+            ms("VICTORY_TEXTURE_ADAPTIVE_LOAD_MS", 24),
+            std::env::var("VICTORY_TEXTURE_ADAPTIVE_THRESHOLD")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(2000),
+        )
+    });
+    choose_texture_span(fixed, due, on, steady, load, threshold)
+}
+
+#[cfg(any(windows, test))]
+fn choose_texture_span(
+    fixed: std::time::Duration,
+    due: usize,
+    on: bool,
+    steady: u64,
+    load: u64,
+    threshold: usize,
+) -> std::time::Duration {
+    if !on {
+        return fixed;
+    }
+    fixed.min(std::time::Duration::from_millis(if due > threshold { load.max(1) } else { steady.max(1) }))
 }

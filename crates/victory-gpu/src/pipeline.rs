@@ -80,8 +80,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: std::sync::RwLock<Option<HashMap<[u8; 32], Arc<Shader>>>> =
-    std::sync::RwLock::new(None);
+static SHADERS: std::sync::RwLock<Option<HashMap<[u8; 32], Arc<Shader>>>> = std::sync::RwLock::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code.
@@ -144,8 +143,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader
 }
 
-/// Evicts unreferenced shader containers after an idle grace period when
-/// `VICTORY_SHADER_TRIM=1` or `VICTORY_LOW_SPEC=1` (ported from Optifana/Neptune).
+/// Only evict shaders owned solely by the cache, after an idle grace period
+/// when `VICTORY_SHADER_TRIM=1` or `VICTORY_LOW_SPEC=1`.
+/// A pending compile, host pipeline or title pipeline keeps its own Arc.
 #[cfg(windows)]
 fn trim_shaders() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -157,7 +157,7 @@ fn trim_shaders() {
     }) {
         return;
     }
-    let now = crate::host::coarse_ms().saturating_add(1);
+    let now = crate::host::now_ms().saturating_add(1);
     let grace = if crate::residency::pressured() { 5_000 } else { 30_000 };
     let mut gone = Vec::new();
     {
@@ -167,13 +167,7 @@ fn trim_shaders() {
             .iter()
             .filter_map(|(key, shader)| {
                 let before = shader.idle_since.load(Relaxed);
-                let (since, evict) = if Arc::strong_count(shader) != 1 {
-                    (0, false)
-                } else if before == 0 {
-                    (now, false)
-                } else {
-                    (before, now.saturating_sub(before) >= grace)
-                };
+                let (since, evict) = shader_idle(Arc::strong_count(shader), before, now, grace);
                 shader.idle_since.store(since, Relaxed);
                 evict.then_some(*key)
             })
@@ -199,10 +193,23 @@ fn trim_shaders() {
     drop(gone);
 }
 
+#[cfg(windows)]
+fn shader_idle(owners: usize, since: u64, now: u64, grace: u64) -> (u64, bool) {
+    if owners != 1 {
+        (0, false)
+    } else if since == 0 {
+        (now, false)
+    } else {
+        (since, now.saturating_sub(since) >= grace)
+    }
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Bytecode stored separately so it can be dropped after PSO creation
+    /// (`VICTORY_DROP_DXIL=1`) and reloaded from disk cache on demand.
     dxil: DxilBytes,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
@@ -218,6 +225,8 @@ pub(crate) struct Translated {
     pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
+// Neptune / RodriON VI b51451f (GPL-3.0). Keep bytecode leases alive
+// across concurrent PSO builds, even when the retained copy is released.
 #[cfg(windows)]
 struct DxilBytes(Mutex<Option<Arc<Vec<u8>>>>);
 
@@ -227,17 +236,9 @@ impl DxilBytes {
         Self(Mutex::new(Some(Arc::new(bytes))))
     }
     fn len(&self) -> usize {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map_or(0, |d| d.len())
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |d| d.len())
     }
-    fn lease(
-        &self,
-        load: impl FnOnce() -> Option<Vec<u8>>,
-        added: impl FnOnce(usize),
-    ) -> Option<Arc<Vec<u8>>> {
+    fn lease(&self, load: impl FnOnce() -> Option<Vec<u8>>, added: impl FnOnce(usize)) -> Option<Arc<Vec<u8>>> {
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             let bytes = load()?;
@@ -278,9 +279,7 @@ impl Shader {
             || {
                 crate::shader_cache::host_shader(&self.container)
                     .map(|s| s.dxil)
-                    .map_err(|e| {
-                        tracing::warn!(hash = %self.hash, error = %e, "could not reload translated DXIL");
-                    })
+                    .map_err(|e| tracing::warn!(hash = %self.hash, error = %e, "could not reload translated DXIL"))
                     .ok()
             },
             |len| {
@@ -929,7 +928,8 @@ mod library;
 mod make;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
-/// has loaded for a while (`library::trim`); called by the host's sweep.
+/// has loaded for a while (`library::trim`) and trims idle shaders
+/// (`trim_shaders`); called by the host's sweep.
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();

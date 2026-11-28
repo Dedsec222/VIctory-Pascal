@@ -1319,25 +1319,65 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+/// Idle snapshot budget, reduced on small hosts or under memory pressure.
+fn snapshot_budget() -> (usize, bool) {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mb| mb.min(4096) << 20)
+    });
+    let limited = crate::residency::limited_host_ram();
+    let pressure = crate::residency::pressured();
+    let budget = asked.unwrap_or(if limited { 256 << 20 } else { 512 << 20 });
+    (if pressure { budget.min(64 << 20) } else { budget }, asked.is_some() || limited || pressure)
+}
+
+fn snapshot_keep_count(capacities: impl Iterator<Item = usize>, count: usize, budget: usize, hard: bool) -> usize {
     let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+    for capacity in capacities.take(count) {
+        total = total.saturating_add(capacity);
+        if total > budget && (hard || kept > 0) {
             break;
         }
         kept += 1;
     }
+    kept
+}
+
+/// Returns a snapshot buffer to the pool, subject to the count and byte budget.
+fn give_back(v: Vec<u8>) {
+    let (budget, hard) = snapshot_budget();
+    if hard && v.capacity() > budget {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let at = pool.partition_point(|old| old.capacity() >= v.capacity());
+    pool.insert(at, v);
+    let first = if hard { pool.partition_point(|v| v.capacity() > budget) } else { 0 };
+    let oversized: Vec<_> = pool.drain(..first).collect();
+    let kept = snapshot_keep_count(pool.iter().map(|v| v.capacity()), snapshots_kept(), budget, hard);
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
+    drop(oversized);
+    drop(gone);
+}
+
+/// Periodic trim also reaches buffers that are never requested again.
+pub(crate) fn trim_snapshot_pool() {
+    let (budget, hard) = snapshot_budget();
+    if !hard {
+        return;
+    }
+    let Ok(mut pool) = POOL.try_lock() else { return };
+    let first = pool.partition_point(|v| v.capacity() > budget);
+    let oversized: Vec<_> = pool.drain(..first).collect();
+    let kept = snapshot_keep_count(pool.iter().map(|v| v.capacity()), snapshots_kept(), budget, true);
+    let gone = pool.split_off(kept);
+    drop(pool);
+    drop(oversized);
     drop(gone);
 }
 
@@ -2947,6 +2987,7 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    trim_exact_idle();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -5532,6 +5573,33 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// bytes), each with the asking that last took it; and the askings so far.
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+
+/// The exact-view cache previously only reclaimed when a new view was made.
+/// Once streaming stops, cold duplicate buffers can otherwise remain indefinitely.
+fn trim_exact_idle() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_TRIM").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let idle_ms = if crate::residency::pressured() { 10_000 } else { 60_000 };
+    let gone: Vec<_> = {
+        let Ok(mut guard) = EXACT.try_lock() else { return };
+        let map = &mut guard.1;
+        let keys: Vec<_> = map
+            .iter()
+            .filter_map(|(key, (shadow, _))| {
+                (Arc::strong_count(shadow) == 1
+                    && crate::host::long_ago(shadow.used.load(Ordering::Relaxed), idle_ms, 4)
+                    && crate::host::references(&shadow.buffer) == 1)
+                    .then_some(*key)
+            })
+            .collect();
+        keys.into_iter().filter_map(|key| map.remove(&key).map(|(shadow, _)| shadow)).collect()
+    };
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

@@ -70,6 +70,27 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// Cap only fully idle upload blocks, never live or resting pieces.
+fn configured_staging_spares() -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_SPARES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.min(STAGING_KEPT))
+    });
+    asked.unwrap_or(if crate::residency::limited_host_ram() { 4 } else { STAGING_KEPT })
+}
+
+fn staging_spares() -> usize {
+    if crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
+        configured_staging_spares().min(1)
+    } else {
+        configured_staging_spares()
+    }
+}
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -87,23 +108,26 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
-        pool.reclaim(tick, staging_limit, true);
+        pool.most = staging_spares();
+        pool.reclaim(tick, limit, true);
     }
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        std::env::var("VICTORY_POOL_IDLE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(SPARE_KEPT)
+            .clamp(SPARE, SPARE_KEPT)
+    });
+    let normal = match memory {
         Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 92 => 0,
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
-    }
+    };
+    normal.min(cap)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -238,15 +262,17 @@ struct Pool<B> {
     /// True for the VRAM texture pool (uses `texture_block_bytes()`); false for
     /// staging & tests (`BLOCK`).
     dynamic_block: bool,
+    /// Prefer partially occupied blocks over empty ones (upload pool only).
+    pack: bool,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, dynamic_block: false }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, dynamic_block: false, pack: false }
     }
 
     const fn new_dynamic(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, dynamic_block: true }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, dynamic_block: true, pack: false }
     }
 
     fn block_bytes(&self) -> u64 {
@@ -277,12 +303,21 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
+        for occupied_only in [true, false] {
+            if occupied_only && !self.pack {
+                continue;
+            }
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && (!occupied_only || !block.free.whole(block_size))
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
+            }
+            if found.is_some() {
                 break;
             }
         }
@@ -444,7 +479,11 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let mut staging = lock(&STAGING);
+    static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    staging.pack = *PACK.get_or_init(|| std::env::var_os("VICTORY_STAGING_PACK").is_some_and(|v| v == "1"));
+    staging.most = staging.most.min(configured_staging_spares());
+    let (piece, memory, again) = staging.take(bytes, 512, now(), || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -456,6 +495,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
+    drop(staging);
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
