@@ -18,14 +18,108 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-// Select the Microsoft Agility SDK 1.620 when shipped beside the executable.
+// Dynamic Microsoft D3D12 Agility SDK selection (ported from VIctory-NVIDIA):
+// if `D3D12\D3D12Core.dll` sits beside `victory.exe`, `match_d3d12_core()`
+// writes its exact SDK version here before delay-loaded `d3d12.dll` initializes;
+// otherwise it matches Windows' own `System32\D3D12Core.dll` so Windows 11
+// systems without a `D3D12\` folder never hit 0x887E0003.
 #[cfg(all(windows, target_env = "msvc"))]
 #[unsafe(no_mangle)]
-pub static D3D12SDKVersion: u32 = 620;
+#[used]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKVersion: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(614);
+
+#[cfg(all(windows, target_env = "msvc"))]
+#[repr(transparent)]
+pub struct SdkPath(*const std::ffi::c_char);
+// SAFETY: points to a static NUL-terminated string literal, never mutated.
+#[cfg(all(windows, target_env = "msvc"))]
+unsafe impl Sync for SdkPath {}
 
 #[cfg(all(windows, target_env = "msvc"))]
 #[unsafe(no_mangle)]
-pub static D3D12SDKPath: &[u8; 9] = b".\\D3D12\\\0";
+#[used]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
+
+/// Agility SDK version of a `D3D12Core.dll` (`1.<sdk>.<patch>.0`) from its
+/// embedded `VS_FIXEDFILEINFO` block.
+#[cfg(all(windows, target_env = "msvc"))]
+fn agility_version(dll: &[u8]) -> Option<u32> {
+    let signature = 0xFEEF_04BD_u32.to_le_bytes();
+    let at = dll.windows(4).position(|w| w == signature)?;
+    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+    let (major, minor) = (most >> 16, most & 0xffff);
+    (major == 1 && minor >= 600).then_some(minor)
+}
+
+/// The `D3D12SDKVersion` exported by a PE32+ `D3D12Core.dll` (used to match
+/// Windows' own `System32\D3D12Core.dll` when no `D3D12\` folder is present).
+#[cfg(all(windows, target_env = "msvc"))]
+fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
+    let pe = u32_at(0x3c)? as usize;
+    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_at(pe + 6)?);
+    let optional = pe + 24;
+    let table = optional + usize::from(u16_at(pe + 20)?);
+    (u16_at(optional)? == 0x20b).then_some(())?;
+    let offset = |rva: u32| -> Option<usize> {
+        (0..sections).find_map(|i| {
+            let s = table + i * 40;
+            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
+        })
+    };
+    let exports = offset(u32_at(optional + 112)?)?;
+    let count = u32_at(exports + 24)? as usize;
+    let functions_at = offset(u32_at(exports + 28)?)?;
+    let names_at = offset(u32_at(exports + 32)?)?;
+    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    (0..count).find_map(|i| {
+        let name = offset(u32_at(names_at + 4 * i)?)?;
+        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+            return None;
+        }
+        let ordinal = usize::from(u16_at(ordinals_at + 2 * i)?);
+        u32_at(offset(u32_at(functions_at + 4 * ordinal)?)?)
+    })
+}
+
+/// Version to request when no `D3D12\D3D12Core.dll` sits beside `victory.exe`:
+/// matches `System32\D3D12Core.dll` (capped at 614 so Windows keeps its own).
+#[cfg(all(windows, target_env = "msvc"))]
+fn os_runtime() -> u32 {
+    let system = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| r"C:\Windows".into());
+    std::fs::read(system.join("System32").join("D3D12Core.dll"))
+        .ok()
+        .and_then(|dll| exported_sdk_version(&dll))
+        .map_or(4, |v| v.min(614))
+}
+
+/// Updates `D3D12SDKVersion` before delay-loaded `d3d12.dll` initializes.
+#[cfg(all(windows, target_env = "msvc"))]
+fn match_d3d12_core() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(core) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")))
+    else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&core) else {
+        D3D12SDKVersion.store(os_runtime(), Relaxed);
+        return;
+    };
+    if let Some(v) = agility_version(&bytes).or_else(|| exported_sdk_version(&bytes)) {
+        D3D12SDKVersion.store(v, Relaxed);
+    } else {
+        D3D12SDKVersion.store(os_runtime(), Relaxed);
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -177,6 +271,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, target_env = "msvc"))]
+    match_d3d12_core();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

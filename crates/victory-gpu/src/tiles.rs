@@ -209,11 +209,14 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     Some((h.heap.clone(), index, runs))
 }
 
+fn tile_idle_release() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILE_IDLE_RELEASE").is_some_and(|v| v == "1"))
+}
+
 /// Gives the runs `runs` of the pool's heap at `index` back; runs that
 /// touch become one. A heap with every tile free goes back to the card,
-/// unless it is the pool's only one. (Called when the texture that held
-/// the tiles is dropped: nothing on the card reads through its mappings
-/// any more, as for any host texture that is dropped.)
+/// unless it is the pool's only one (or always with `VICTORY_TILE_IDLE_RELEASE=1`).
 fn give_back(index: usize, runs: &[(u32, u32)]) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(h)) = pool.get_mut(index) else {
@@ -230,7 +233,7 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     }
     h.free = joined;
     let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && pool.iter().flatten().count() > 1 {
+    if all_free && (pool.iter().flatten().count() > 1 || tile_idle_release()) {
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);

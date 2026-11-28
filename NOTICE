@@ -20,6 +20,10 @@ Code taken from other forks:
 - The adaptive low-end policy (`crates/victory-gpu/src/lowspec.rs`,
   `VICTORY_LOW_SPEC=1`) is ported from OptiJuegos / OptiJogos (`OptiSix` /
   `VICTORY OPTIFANA FIXES`) — https://x.com/OptiJogos/status/2126468075889508485
+- Dynamic Agility SDK selection, placed-descriptor normalization
+  (`VICTORY_PLACED_NORMAL`), barrier coalescing (`VICTORY_JOIN_BARRIERS`), and
+  idle RAM/VRAM trims are merged from VIctory-LITE v5 / v5.1 (incorporating
+  work from trustno1-coder/VIctory-NVIDIA and Dathinel/victory-4gb).
 
 Changes made in this repository are by robot00f, AI-assisted, and are listed in
 the commit history. No game files, keys, or extracted assets are included.
