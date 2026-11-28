@@ -1,5 +1,7 @@
 # VIctory-Pascal
 
+[![CI](https://github.com/robot00f/VIctory-Pascal/actions/workflows/ci.yml/badge.svg)](https://github.com/robot00f/VIctory-Pascal/actions/workflows/ci.yml)
+
 A build of [VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE) for **one
 machine**:
 
@@ -64,16 +66,24 @@ the shader cache and the saves outside this repository.
 
 ## State
 
-Experimental. The title reaches the story mode, and the mesh and barycentric
-fallbacks run on the GTX 1050 Ti, but runs still end with a host GPU failure
-(a command list that does not close) after several minutes, and frame time is
-far from playable. Not ready for normal play.
+Experimental. Menus and loading screens run at 30 fps, and the title enters
+playable 3D story mode on the GTX 1050 Ti + i7-2600 with portable mesh
+expansion and GS barycentric fallbacks active (`500+` expanded mesh pipelines,
+dedicated VRAM steady around `2.8–3.0 GB / 3.3 GB`, 10+ minute sessions with
+`VICTORY_TEXTURE_MAX_DIM=512` and `VICTORY_TEXTURE_MAX_DIM_AUX=256`). Story-mode
+frame time is still far from playable (~2–5 fps), limited primarily by 16 GB
+system RAM / WDDM shared memory pressure, four remaining wave64-only compute
+shaders, and CPU submission overhead. Not ready for normal play.
 
-Diagnostics, in a diagnostics build:
+Diagnostics (supported directly in `--release` or `--features diagnostics` when
+`d3d12SDKLayers.dll` from `Microsoft.Direct3D.D3D12` 1.620.2 sits beside
+`D3D12Core.dll` in `target\release\D3D12\`):
 
 ```powershell
-cargo build --profile diag -p victory --features diagnostics
+cargo build --release --locked -p victory --features diagnostics
 $env:VICTORY_D3D12_DEBUG = "1"
+$env:VICTORY_D3D12_DRED = "light"
+.\Iniciar_VIctory_1050Ti.cmd
 ```
 
 ## Credits and license

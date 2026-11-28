@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Windows x64 (Policy, Build & Unit Tests)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Enforce clean-room asset policy
+        run: cargo test --locked -p xtask
+
+      - name: Build VIctory-Pascal (release)
+        run: cargo build --release --locked -p victory
+
+      - name: Build isa-census tool
+        run: cargo build --release --locked --manifest-path tools/isa-census/Cargo.toml
+
+      - name: Run pre-AVX2 / F16C AOT stub & loader unit tests
+        run: cargo test --release --locked -p victory-loader --lib
+
+      - name: Run portable mesh expansion & barycentric GS shader unit tests
+        run: cargo test --release --locked -p victory-shader --lib
+
+      - name: Run isa-census unit tests
+        run: cargo test --release --locked --manifest-path tools/isa-census/Cargo.toml
+
+      - name: Upload Windows x64 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: victory-pascal-windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/victory.exe
+            tools/isa-census/target/release/isa-census.exe
+            Iniciar_VIctory_1050Ti.cmd
+            LICENSE
+            NOTICE
+            README.md
