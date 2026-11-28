@@ -5,30 +5,47 @@ title VIctory Pascal (GTX 1050 Ti 4 GB + i7-2600 + 16 GB RAM)
 set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 
-if not defined VICTORY_GAME_DIR (
-    if exist "D:\leonida-ssd\game\game_scarlett_master.exe" set "VICTORY_GAME_DIR=D:\leonida-ssd\game"
+set "SAVED_CFG=%ROOT_DIR%\.victory-game-dir.txt"
+if not defined VICTORY_GAME_DIR if exist "%SAVED_CFG%" (
+    set /p "VICTORY_GAME_DIR="<"%SAVED_CFG%"
 )
-if not defined VICTORY_GAME_DIR (
-    echo [ERROR] Defini VICTORY_GAME_DIR apuntando a la carpeta del juego.
+if defined VICTORY_GAME_DIR call :clean_game_dir
+
+:ask_game_dir
+if defined VICTORY_GAME_DIR if exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" goto :have_game_dir
+echo.
+echo [VIctory Pascal] No se encontro la carpeta del juego automaticamente.
+echo Arrastra y solta la carpeta del dump aca - o pega la ruta - y presiona Enter:
+echo   Ejemplo: D:\Games\MyDump
+echo.
+set "USER_DIR="
+set /p "USER_DIR=Carpeta del juego: "
+if not defined USER_DIR (
+    echo [ERROR] No se ingreso ninguna carpeta.
     pause
     exit /b 1
 )
+set "VICTORY_GAME_DIR=%USER_DIR%"
+call :clean_game_dir
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
     echo [ERROR] No se encontro "%VICTORY_GAME_DIR%\game_scarlett_master.exe".
-    pause
-    exit /b 1
+    set "VICTORY_GAME_DIR="
+    goto :ask_game_dir
 )
+>"%SAVED_CFG%" echo %VICTORY_GAME_DIR%
 
+:have_game_dir
+for %%P in ("%VICTORY_GAME_DIR%\..") do set "GAME_PARENT=%%~fP"
 if not defined VICTORY_CACHE_DIR (
-    if exist "D:\leonida-ssd" (
-        set "VICTORY_CACHE_DIR=D:\leonida-ssd\victory-cache"
+    if exist "%GAME_PARENT%\victory-cache" (
+        set "VICTORY_CACHE_DIR=%GAME_PARENT%\victory-cache"
     ) else (
         set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory-Pascal\cache"
     )
 )
 if not defined VICTORY_DATA_DIR (
-    if exist "D:\leonida-ssd" (
-        set "VICTORY_DATA_DIR=D:\leonida-ssd\victory-data"
+    if exist "%GAME_PARENT%\victory-data" (
+        set "VICTORY_DATA_DIR=%GAME_PARENT%\victory-data"
     ) else (
         set "VICTORY_DATA_DIR=%LOCALAPPDATA%\VIctory-Pascal\data"
     )
@@ -54,7 +71,6 @@ if not exist "%ROOT_DIR%\target\release\D3D12\D3D12Core.dll" (
 
 rem --- Perfil Pascal GTX 1050 Ti (4 GB VRAM) + Intel i7-2600 + 16 GB DDR3 ---
 set "VICTORY_SKIP_CPU_CHECK=1"
-set "LEONIDA_ISA_FUSE_4B=1"
 set "VICTORY_LOW_SPEC=1"
 set "VICTORY_DROP_DXIL=1"
 set "VICTORY_SHADER_TRIM=1"
@@ -175,3 +191,17 @@ echo Proceso finalizado con codigo: %RC%
 echo Log guardado en: %LOGFILE%
 pause
 exit /b %RC%
+
+:clean_game_dir
+set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:"=%"
+:clean_game_dir_loop
+if not defined VICTORY_GAME_DIR goto :eof
+if "%VICTORY_GAME_DIR:~-1%"==" " (
+    set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:~0,-1%"
+    goto :clean_game_dir_loop
+)
+if "%VICTORY_GAME_DIR:~-1%"=="\" (
+    set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:~0,-1%"
+    goto :clean_game_dir_loop
+)
+goto :eof
