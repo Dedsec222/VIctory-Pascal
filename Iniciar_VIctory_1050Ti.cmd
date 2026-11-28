@@ -145,8 +145,9 @@ set "VICTORY_JOIN_BARRIERS=1"
 set "VICTORY_INDIRECT_WINDOW=1"
 set "VICTORY_RELAY_COPY=1"
 set "VICTORY_INDIRECT_BATCH=2"
-set "VICTORY_CARD_AWAKE=1"
+set "VICTORY_CARD_AWAKE=0"
 set "VICTORY_MAX_ANISO=4"
+set "VICTORY_PORT_CONSTANTS_ORDER_ALONE=0"
 set "VICTORY_WC_NO_BACK=1"
 set "VICTORY_WC_NO_BACK_MIN_KB=1024"
 set "VICTORY_THIN=1"
@@ -201,7 +202,8 @@ set "RC=%ERRORLEVEL%"
 echo.
 echo Proceso finalizado con codigo: %RC%
 echo Log guardado en: %LOGFILE%
-pause
+echo Presiona cualquier tecla para cerrar esta ventana...
+pause >nul
 exit /b %RC%
 
 :clean_game_dir
