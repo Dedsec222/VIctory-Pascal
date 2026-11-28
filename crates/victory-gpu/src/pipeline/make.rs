@@ -99,6 +99,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         }
         return Some("copies vertices for BVH update without BVH builder, left out");
     }
+    if shaders.iter().any(|s| s.stage == "mesh")
+        && std::env::var_os("VICTORY_MESH_EXPANSION").is_some_and(|v| v == "0")
+        && crate::host::host().is_some_and(|h| !h.mesh_shaders())
+    {
+        return Some("mesh stage disabled by VICTORY_MESH_EXPANSION=0");
+    }
     None
 }
 

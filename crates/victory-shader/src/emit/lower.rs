@@ -111,9 +111,26 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_as(parts, counted, None)
+}
+
+pub(super) fn expand_mesh(
+    parts: &Parts,
+    layout: super::mesh_expand::Layout,
+) -> Result<Lowered, ShaderError> {
+    lower_as(parts, false, Some(layout))
+}
+
+fn lower_as(
+    parts: &Parts,
+    counted: bool,
+    expansion: Option<super::mesh_expand::Layout>,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let mut lower = Lower::new(parts, &bad);
+        lower.expansion = expansion;
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -321,6 +338,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    expansion: Option<super::mesh_expand::Layout>,
+    expansion_base: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1122,10 +1141,31 @@ fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start,
+/// what it writes for the console's own hardware, and whether `SV_Barycentrics`
+/// is synthesized via geometry shader (`1` = fallback on Pascal).
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(!host_barycentrics()),
+    ]
+}
+
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Tells the translator whether the host D3D12 adapter supports hardware
+/// `SV_Barycentrics` / `attributeAtVertex` (`false` on NVIDIA Pascal).
+pub fn set_host_barycentrics(on: bool) {
+    HOST_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether emitted pixel shaders may declare `SV_Barycentrics` / `attributeAtVertex`.
+pub fn host_barycentrics() -> bool {
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var_os("VICTORY_NO_BARYCENTRICS").is_none_or(|v| v != "1")
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1713,6 +1753,8 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            expansion: None,
+            expansion_base: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2442,6 +2484,10 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if self.expansion.is_some() {
+            self.s.mesh = None;
+            self.s.outputs.clear();
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2744,12 +2790,53 @@ impl<'a> Lower<'a> {
     /// input): i is y and j is z.
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
+    fn free_ps_row(&self) -> Option<u32> {
+        (0..32u32)
+            .rev()
+            .find(|&r| !self.s.inputs.iter().any(|e| e.row == Some(r)))
+    }
+
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics() {
+            let vbary = |e: &SigElement| e.name == "VBARY";
+            let id = match self
+                .s
+                .inputs
+                .iter()
+                .position(|e| vbary(e) && (e.interp == mode || e.usage == 0))
+            {
+                Some(id) => id,
+                None => {
+                    let count = self.s.inputs.iter().filter(|e| vbary(e)).count() as u32;
+                    if count >= 2 {
+                        return Val::Missing("barycentrics of a third interpolation mode");
+                    }
+                    let Some(row) = self.free_ps_row() else {
+                        return Val::Missing("no free PS input row for VBARY");
+                    };
+                    self.s.inputs.push(SigElement {
+                        name: "VBARY".into(),
+                        index: count,
+                        kind: 0,
+                        comp: 9,
+                        interp: mode,
+                        row: Some(row),
+                        col: 0,
+                        cols: 2,
+                        usage: 0,
+                        half: false,
+                    });
+                    self.s.inputs.len() - 1
+                }
+            };
+            self.s.inputs[id].interp = mode;
+            return self.load_any_input(id, index);
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -4605,6 +4692,10 @@ impl<'a> Lower<'a> {
     // counts if that shows in frame time.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
+        if let Some(layout) = self.expansion {
+            self.expansion_prologue(layout, threads);
+            return Ok(());
+        }
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
@@ -4669,6 +4760,39 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    fn expansion_prologue(&mut self, layout: super::mesh_expand::Layout, threads: u32) {
+        use super::mesh_expand::{CULLED, write};
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let base = layout.group_base(&mut self.s, group);
+        self.expansion_base = Some(base);
+        let lane = self.mesh_thread();
+        for (is_vertex, count) in [(false, layout.primitives), (true, layout.vertices)] {
+            let culled = self.s.m.i32(CULLED);
+            for start in (0..count).step_by(threads as usize) {
+                let first = self.s.m.i32(start);
+                let index = self.s.m.bin(self.cur, Bin::Add, lane, first);
+                let guard = (start + threads > count).then(|| {
+                    let count = self.s.m.i32(count);
+                    self.s.m.cmp(self.cur, pred::IULT, index, count)
+                });
+                let guarded = self.begin_guarded(guard);
+                let address = if is_vertex {
+                    layout.vertex_at(&mut self.s, self.cur, base, index)
+                } else {
+                    layout.primitive_at(&mut self.s, self.cur, base, index)
+                };
+                if is_vertex {
+                    layout.clear_vertex(&mut self.s, self.cur, address);
+                } else {
+                    write(&mut self.s, self.cur, address, culled);
+                }
+                self.end_guarded(guarded, &[]);
+            }
+        }
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -10673,6 +10797,47 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if !host_barycentrics() {
+            let entry = self.s.entry;
+            let load_id = if k == 0 {
+                id
+            } else {
+                let orig_row = self.s.inputs[id].row.unwrap_or(0);
+                let orig_comp = self.s.inputs[id].comp;
+                let orig_cols = self.s.inputs[id].cols;
+                let sem_name = if k == 1 { "VVTXA" } else { "VVTXB" };
+                match self
+                    .s
+                    .inputs
+                    .iter()
+                    .position(|e| e.name == sem_name && e.index == orig_row)
+                {
+                    Some(found) => found,
+                    None => match self.free_ps_row() {
+                        Some(row) => {
+                            self.s.inputs.push(SigElement {
+                                name: sem_name.into(),
+                                index: orig_row,
+                                kind: 0,
+                                comp: orig_comp,
+                                interp: 1,
+                                row: Some(row),
+                                col: 0,
+                                cols: orig_cols,
+                                usage: 0,
+                                half: false,
+                            });
+                            self.s.inputs.len() - 1
+                        }
+                        None => id,
+                    },
+                }
+            };
+            let Val::I32(bits) = self.load_any_input(load_id, col) else {
+                return self.s.m.f32(0);
+            };
+            return self.s.m.cast(entry, Cast::Bitcast, bits, self.s.t.f32);
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -12287,6 +12452,37 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let expanded = if let Some(layout) = self.expansion {
+            if primitive {
+                return Err("primitive attributes in mesh expansion");
+            }
+            let index = self.mesh_thread();
+            let vertex =
+                layout.vertex_at(&mut self.s, self.cur, self.expansion_base.unwrap(), index);
+            if e.target == Target::Position(0) && !stores.is_empty() {
+                if stores.len() != 4 {
+                    return Err("a partial position export in mesh expansion");
+                }
+                let written = self.s.m.i32(1);
+                super::mesh_expand::write(&mut self.s, self.cur, vertex, written);
+            }
+            if e.target == Target::Position(1) && layout.clip_columns != 0 {
+                if stores.len() != usize::from(layout.clip_columns) {
+                    return Err("a partial clip distance export in mesh expansion");
+                }
+                // The position and clip exports can be on different paths.
+                // A vertex is readable only after both flags are written in
+                // this invocation, regardless of their order.
+                let four = self.s.m.i32(4);
+                let marker = self.s.m.bin(self.cur, Bin::Add, vertex, four);
+                let written = self.s.m.i32(1);
+                super::mesh_expand::write(&mut self.s, self.cur, marker, written);
+            }
+            Some((layout, vertex))
+        } else {
+            None
+        };
+        let mut expanded_stores: Vec<(u32, V)> = Vec::new();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -12304,6 +12500,10 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            if let Some((layout, _)) = expanded {
+                expanded_stores.push((layout.component(el, col), x));
+                continue;
+            }
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -12333,6 +12533,28 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        if let Some((_, vertex)) = expanded
+            && !expanded_stores.is_empty()
+        {
+            expanded_stores.sort_unstable_by_key(|&(offset, _)| offset);
+            let mut i = 0;
+            while i < expanded_stores.len() {
+                let base = expanded_stores[i].0;
+                let mut words = [expanded_stores[i].1; 4];
+                let mut count = 1usize;
+                while count < 4
+                    && i + count < expanded_stores.len()
+                    && expanded_stores[i + count].0 == base + (count as u32) * 4
+                {
+                    words[count] = expanded_stores[i + count].1;
+                    count += 1;
+                }
+                let offset = self.s.m.i32(base);
+                let at = self.s.m.bin(self.cur, Bin::Add, vertex, offset);
+                super::mesh_expand::write_words(&mut self.s, self.cur, at, &words[..count]);
+                i += count;
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -12384,6 +12606,14 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if let Some(layout) = self.expansion {
+            let addr = layout.primitive_at(&mut self.s, c, self.expansion_base.unwrap(), flat);
+            let invalid = self.s.m.i32(super::mesh_expand::CULLED);
+            let packed = self.s.m.select(c, culled, invalid, x);
+            super::mesh_expand::write(&mut self.s, c, addr, packed);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let mut args = vec![flat];
         for i in indices {

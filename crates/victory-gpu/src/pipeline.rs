@@ -66,6 +66,11 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    expanded_mesh: OnceLock<Result<victory_shader::emit::MeshExpansion, String>>,
+    /// First sweep at which only the shader cache owned this container.
+    #[cfg(windows)]
+    idle_since: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Shader {
@@ -75,10 +80,11 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: std::sync::RwLock<Option<HashMap<[u8; 32], Arc<Shader>>>> =
+    std::sync::RwLock::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
@@ -103,8 +109,16 @@ pub(crate) fn kept() -> [u64; 7] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
+    {
+        let shaders = SHADERS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shader) = shaders.as_ref().and_then(|map| map.get(full.as_bytes())) {
+            #[cfg(windows)]
+            shader.idle_since.store(0, std::sync::atomic::Ordering::Relaxed);
+            return shader.clone();
+        }
+    }
+    let mut shaders = SHADERS.write().unwrap_or_else(|e| e.into_inner());
+    let shader = shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
@@ -118,15 +132,78 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                expanded_mesh: OnceLock::new(),
+                #[cfg(windows)]
+                idle_since: std::sync::atomic::AtomicU64::new(0),
             })
         })
-        .clone()
+        .clone();
+    #[cfg(windows)]
+    shader.idle_since.store(0, std::sync::atomic::Ordering::Relaxed);
+    shader
+}
+
+/// Evicts unreferenced shader containers after an idle grace period when
+/// `VICTORY_SHADER_TRIM=1` or `VICTORY_LOW_SPEC=1` (ported from Optifana/Neptune).
+#[cfg(windows)]
+fn trim_shaders() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_TRIM")
+            .or_else(|| std::env::var_os("VICTORY_LOW_SPEC"))
+            .is_some_and(|v| v == "1")
+    }) {
+        return;
+    }
+    let now = crate::host::coarse_ms().saturating_add(1);
+    let grace = if crate::residency::pressured() { 5_000 } else { 30_000 };
+    let mut gone = Vec::new();
+    {
+        let Ok(mut shaders) = SHADERS.try_write() else { return };
+        let Some(map) = shaders.as_mut() else { return };
+        let keys: Vec<_> = map
+            .iter()
+            .filter_map(|(key, shader)| {
+                let before = shader.idle_since.load(Relaxed);
+                let (since, evict) = if Arc::strong_count(shader) != 1 {
+                    (0, false)
+                } else if before == 0 {
+                    (now, false)
+                } else {
+                    (before, now.saturating_sub(before) >= grace)
+                };
+                shader.idle_since.store(since, Relaxed);
+                evict.then_some(*key)
+            })
+            .collect();
+        for key in keys {
+            if let Some(shader) = map.remove(&key) {
+                KEPT[0].fetch_sub(1, Relaxed);
+                KEPT[1].fetch_sub(shader.container.len() as u64, Relaxed);
+                if let Some(Some(t)) = shader.translated.get() {
+                    KEPT[2].fetch_sub(1, Relaxed);
+                    KEPT[3].fetch_sub(t.dxil.len() as u64, Relaxed);
+                }
+                gone.push(shader);
+            }
+        }
+        if map.capacity() > map.len().saturating_mul(4).max(1024) {
+            map.shrink_to_fit();
+        }
+    }
+    if !gone.is_empty() {
+        tracing::info!(count = gone.len(), "released idle shader containers and translations");
+    }
+    drop(gone);
 }
 
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    dxil: DxilBytes,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -142,7 +219,86 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
+struct DxilBytes(Mutex<Option<Arc<Vec<u8>>>>);
+
+#[cfg(windows)]
+impl DxilBytes {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Mutex::new(Some(Arc::new(bytes))))
+    }
+    fn len(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |d| d.len())
+    }
+    fn lease(
+        &self,
+        load: impl FnOnce() -> Option<Vec<u8>>,
+        added: impl FnOnce(usize),
+    ) -> Option<Arc<Vec<u8>>> {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let bytes = load()?;
+            added(bytes.len());
+            *held = Some(Arc::new(bytes));
+        }
+        held.clone()
+    }
+    fn release(&self, removed: impl FnOnce(usize)) {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = held.take() {
+            removed(bytes.len());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn drop_dxil() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_DROP_DXIL")
+            .or_else(|| std::env::var_os("VICTORY_LOW_SPEC"))
+            .is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(windows)]
 impl Shader {
+    pub(crate) fn expanded_mesh(&self) -> Result<&victory_shader::emit::MeshExpansion, &str> {
+        self.expanded_mesh
+            .get_or_init(|| crate::shader_cache::host_mesh_expansion(&self.container))
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
+        self.translated()?.dxil.lease(
+            || {
+                crate::shader_cache::host_shader(&self.container)
+                    .map(|s| s.dxil)
+                    .map_err(|e| {
+                        tracing::warn!(hash = %self.hash, error = %e, "could not reload translated DXIL");
+                    })
+                    .ok()
+            },
+            |len| {
+                KEPT[3].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+            },
+        )
+    }
+
+    pub(crate) fn release_dxil(&self) {
+        if drop_dxil()
+            && let Some(Some(t)) = self.translated.get()
+        {
+            t.dxil.release(|len| {
+                KEPT[3].fetch_sub(len as u64, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -156,13 +312,15 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(bytes) = t.dxil.lease(|| None, |_| {})
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &*bytes);
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -206,7 +364,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let mut host = crate::shader_cache::host_shader(container)?;
+    let dxil = DxilBytes::new(std::mem::take(&mut host.dxil));
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -226,6 +385,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        dxil,
         threads,
         used,
         tables,
@@ -773,6 +933,7 @@ mod make;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+    trim_shaders();
 }
 
 /// The pipeline library's part of the report when the host device is

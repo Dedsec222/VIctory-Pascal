@@ -42,4 +42,49 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    agility_sdk_for_tests();
+}
+
+/// The Agility SDK loads only when the executable exports `D3D12SDKVersion` and
+/// `D3D12SDKPath`; `apps/victory` does it for the binary, but a unit test is its
+/// own executable and needs the same two symbols. Without them Windows 10 falls
+/// back to the inbox `d3d12.dll` (shader model 6.5), which refuses a root
+/// signature with a directly indexed heap (`0xC00`).
+///
+/// The path the SDK reads is relative to the executable, and `cargo test` puts
+/// it in `target/<profile>/deps`, so the DLL is staged next to it there.
+fn agility_sdk_for_tests() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    println!("cargo:rustc-link-arg-tests=/EXPORT:D3D12SDKVersion,DATA");
+    println!("cargo:rustc-link-arg-tests=/EXPORT:D3D12SDKPath,DATA");
+
+    let Ok(out) = std::env::var("OUT_DIR") else { return };
+    // `out` is `target/<profile>/build/<crate>-<hash>/out`.
+    let Some(profile) = Path::new(&out).ancestors().nth(3) else { return };
+    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let agility_dir = here.join("../../agility_d3d12");
+    let source = agility_dir.join("D3D12Core.dll");
+    if !source.is_file() {
+        return;
+    }
+    let sdk_layers = agility_dir.join("d3d12SDKLayers.dll");
+    let directory = profile.join("deps/D3D12");
+    if std::fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", source.display());
+    let _ = std::fs::copy(&source, directory.join("D3D12Core.dll"));
+    if sdk_layers.is_file() {
+        let _ = std::fs::copy(&sdk_layers, directory.join("d3d12SDKLayers.dll"));
+    }
+    // Cargo 1.97+ places `--lib` unit test binaries under `OUT_DIR` as well.
+    let out_d3d12 = Path::new(&out).join("D3D12");
+    if std::fs::create_dir_all(&out_d3d12).is_ok() {
+        let _ = std::fs::copy(&source, out_d3d12.join("D3D12Core.dll"));
+        if sdk_layers.is_file() {
+            let _ = std::fs::copy(&sdk_layers, out_d3d12.join("d3d12SDKLayers.dll"));
+        }
+    }
 }

@@ -119,6 +119,17 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut o3).cast(),
+                    size_of_val(&o3) as u32,
+                )
+                .is_ok()
+            {
+                super::set_host_barycentrics(o3.BarycentricsSupported.as_bool());
+            }
             Ok(Host { device })
         }
     }

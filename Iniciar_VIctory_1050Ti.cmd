@@ -1,0 +1,157 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+title VIctory Pascal (GTX 1050 Ti 4 GB + i7-2600 + 16 GB RAM)
+
+set "ROOT_DIR=%~dp0"
+if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
+
+if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=D:\leonida-ssd\game"
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
+    echo [ERROR] No se encontro "%VICTORY_GAME_DIR%\game_scarlett_master.exe".
+    pause
+    exit /b 1
+)
+
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=D:\leonida-ssd\victory-cache"
+if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=D:\leonida-ssd\victory-data"
+if not exist "%VICTORY_CACHE_DIR%" mkdir "%VICTORY_CACHE_DIR%"
+if not exist "%VICTORY_DATA_DIR%" mkdir "%VICTORY_DATA_DIR%"
+if not exist "%ROOT_DIR%\logs" mkdir "%ROOT_DIR%\logs"
+
+set "RUNNER=%ROOT_DIR%\target\release\victory.exe"
+if not exist "%RUNNER%" (
+    echo [ERROR] No se encontro "%RUNNER%". Compila primero con cargo build --release -p victory.
+    pause
+    exit /b 1
+)
+
+if not exist "%ROOT_DIR%\target\release\D3D12\D3D12Core.dll" (
+    if exist "%ROOT_DIR%\agility_d3d12\D3D12Core.dll" (
+        mkdir "%ROOT_DIR%\target\release\D3D12" 2>nul
+        copy /y "%ROOT_DIR%\agility_d3d12\D3D12Core.dll" "%ROOT_DIR%\target\release\D3D12\D3D12Core.dll" >nul
+        copy /y "%ROOT_DIR%\agility_d3d12\d3d12SDKLayers.dll" "%ROOT_DIR%\target\release\D3D12\d3d12SDKLayers.dll" >nul
+    )
+)
+
+rem --- Perfil Pascal GTX 1050 Ti (4 GB VRAM) + Intel i7-2600 + 16 GB DDR3 ---
+set "VICTORY_SKIP_CPU_CHECK=1"
+set "LEONIDA_ISA_FUSE_4B=1"
+set "VICTORY_LOW_SPEC=1"
+set "VICTORY_DROP_DXIL=1"
+set "VICTORY_SHADER_TRIM=1"
+set "VICTORY_RESIDENCY=1"
+set "VICTORY_RESIDENCY_LIMITED=1"
+
+rem --- Emulacion Pascal SM 6.6: Mesh Shader -> Compute + VS + Barycentric GS ---
+set "VICTORY_MESH_EXPANSION=1"
+set "VICTORY_MESH_EXPANSION_MB=48"
+set "VICTORY_MESH_BATCH=1"
+
+rem --- Ventana 1280x720 + Escala 3D 0.4 (768x432 multiplo exacto de 16/4; 0.35=378 rompia D3D12) ---
+set "VICTORY_DISPLAY_MODE=1920x1080"
+set "VICTORY_WINDOW_MAX=1280x720"
+set "VICTORY_RENDER_SCALE=0.4"
+set "VICTORY_OWN_UPSCALER=1"
+set "VICTORY_TEXTURE_MAX_DIM=512"
+set "VICTORY_TEXTURE_MAX_DIM_AUX=256"
+set "VICTORY_TEXTURE_DROP_MIPS=0"
+set "VICTORY_TEXTURE_PRESSURE_CAP=1"
+set "VICTORY_TEXTURE_KEEP=0"
+set "VICTORY_TEXTURE_ROOM_PERCENT=90"
+set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1408"
+
+rem --- Control estricto de 16 GB RAM DDR3 / WDDM Shared y Pool de 4 MiB ---
+set "VICTORY_CARD_BUFFERS_MB=128"
+set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+set "VICTORY_CARD_WINDOWS_MB=0"
+set "VICTORY_MEMORY_CARD_MB=0"
+set "VICTORY_WINDOW_KB=1024"
+set "VICTORY_WINDOW_IDLE_MS=1500"
+set "VICTORY_SEND_SPARE_MB=16"
+set "VICTORY_POOL_BLOCK_MB=4"
+set "VICTORY_TARGET_SWEEP=1"
+set "VICTORY_KEEP_FREED=0"
+set "VICTORY_BURY_LAG=8"
+set "VICTORY_RIPE_BLOCKS=0"
+
+rem --- Streaming en Copy Queue (ajustado para 4 nucleos / 8 hilos i7-2600 + 16 GB RAM) ---
+set "VICTORY_TEXTURE_STAGE_MB=64"
+set "VICTORY_TEXTURE_STAGE_MS=350"
+set "VICTORY_EARLY_TEXTURES_MS=35"
+set "VICTORY_MAP_THREADS=2"
+set "VICTORY_UPLOAD_AHEAD=1"
+set "VICTORY_SHOW_AFTER=1"
+set "VICTORY_LEVELS_ON_DEMAND=0"
+set "VICTORY_TEXTURE_NO_WAIT=1"
+set "VICTORY_TEXTURE_BACK=1"
+
+rem --- Estabilidad GPU, Sin RT, 4 hilos helper en i7-2600, HUD F2 y Teclado/Mouse ---
+set "VICTORY_NO_WATCHDOG=1"
+set "VICTORY_BVH_MISS=1"
+set "VICTORY_PIPELINE_WAIT_MS=5000"
+set "VICTORY_DYNAMIC_SLOTS=262144"
+set "VICTORY_RELAY=2"
+set "VICTORY_CARD_STEPS=2"
+set "VICTORY_WIDE_BACK=1"
+set "VICTORY_CARD_REHASH_RUNS=1"
+set "VICTORY_JOIN_COPIES=1"
+set "VICTORY_INDIRECT_WINDOW=1"
+set "VICTORY_RELAY_COPY=1"
+set "VICTORY_INDIRECT_BATCH=2"
+set "VICTORY_CARD_AWAKE=0"
+set "VICTORY_MAX_ANISO=4"
+set "VICTORY_PORT_CONSTANTS_ORDER_ALONE=0"
+set "VICTORY_WC_NO_BACK=1"
+set "VICTORY_WC_NO_BACK_MIN_KB=1024"
+set "VICTORY_THIN=1"
+set "VICTORY_THIN_THREADS=3"
+set "VICTORY_JOIN_PARTS=4"
+set "VICTORY_PORT_CONSTANTS=1"
+set "VICTORY_KBM_GTA=1"
+set "VICTORY_HELPER_PRIORITY=1"
+set "VICTORY_RAW_VIEW_CLAMP=1"
+set "VICTORY_PANEL=1"
+set "VICTORY_VRAM_STATS=1"
+set "VICTORY_SKIP_PIPELINES=02384a60fda6f2d0,731a39171b568298"
+
+rem --- Iluminacion indirecta calibrada SIN rebote infinito (corrige pantalla blanca) + CAS ---
+set "VICTORY_AMBIENT=0.65"
+set "VICTORY_AMBIENT_ONCE=1"
+set "VICTORY_AMBIENT_FLOOR=0.18"
+set "VICTORY_AMBIENT_SHADE=0.5,0.5"
+set "VICTORY_AMBIENT_AIR=0.6"
+set "VICTORY_AMBIENT_MOST=2.0"
+set "VICTORY_AMBIENT_SPECULAR=0.5"
+set "VICTORY_SHADOW_LIFT=0.0"
+set "VICTORY_SHARPEN=0.45"
+
+if not defined VICTORY_LOG set "VICTORY_LOG=info"
+if not defined VICTORY_D3D12_DEBUG set "VICTORY_D3D12_DEBUG=1"
+if not defined VICTORY_D3D12_DRED set "VICTORY_D3D12_DRED=light"
+
+for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "TS=%%I"
+set "LOGFILE=%ROOT_DIR%\logs\victory_%TS%.log"
+set "VICTORY_LOG_FILE=%LOGFILE%"
+
+(
+    echo ============================================================================
+    echo  VIctory Pascal - GTX 1050 Ti ^(4 GB^) + Intel Core i7-2600 + SSD Cache
+    echo  Juego : %VICTORY_GAME_DIR%\game_scarlett_master.exe
+    echo  Cache : %VICTORY_CACHE_DIR%
+    echo  Log   : %LOGFILE% ^(UTF-8 directo sin cortes + D3D12 Debug + DRED light^)
+    echo ============================================================================
+) > "%LOGFILE%"
+
+type "%LOGFILE%"
+
+"%RUNNER%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
+set "RC=%ERRORLEVEL%"
+(
+    echo.
+    echo Proceso finalizado con codigo: %RC%
+) >> "%LOGFILE%"
+echo.
+echo Proceso finalizado con codigo: %RC%
+echo Log guardado en: %LOGFILE%
+pause
+exit /b %RC%

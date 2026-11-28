@@ -615,7 +615,7 @@ pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12R
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+pub(super) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -3003,8 +3003,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
-                        assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu);
+                        assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
@@ -3035,13 +3035,13 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         use batch::{JOBS, SLOT, TABLE, TIMES, Table, job};
         let mut memory = vec![0xffff_ffffu32; TABLE as usize / 4 + 1];
         // SAFETY: the vector holds the table and outlives its use.
-        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 4096, [7, 9, 0, 0]) };
+        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 4096, [7, 9, 0, 0, 0, 0, 0, 0]) };
         assert_eq!(t.place(7, 64, 10), Some(4096));
         assert_eq!(t.place(9, 64, 10), Some(4096 + u64::from(SLOT)));
         assert_eq!(t.place(7, 64, 2), Some(4096 + 2 * u64::from(SLOT)), "another kind is another record");
         // The same record again: the same place, charged twice.
         assert_eq!(t.place(9, 64, 10), Some(4096 + u64::from(SLOT)));
-        assert_eq!(&memory[..4], [3, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]);
+        assert_eq!(&memory[..4], [3, 0, 0, 0]);
         assert_eq!(memory[4..8], [job(0, 10, 1), 64, 4096, 0]);
         assert_eq!(memory[8..12], [job(1, 10, 2), 64, 4096 + SLOT, 0]);
         assert_eq!(job(1, 10, 2), 1 | 10 << 4 | 3 << 8 | 2 << 16);
@@ -3113,9 +3113,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu);
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu, src_gpu, src_gpu, src_gpu, src_gpu], table_gpu);
                     // SAFETY: the mapped table; the list has not run.
-                    let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
+                    let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0, 0, 0, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
                 } else {
                     assert!(record_clamp_as(
@@ -3161,7 +3161,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -3170,7 +3170,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(r as usize * 4 + w).write_volatile(word);
                     }
                 }
-                batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
+                batch::Table::new(table_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0])
             };
             for _ in 0..times {
                 for r in 0..records {
@@ -3294,9 +3294,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);
+                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; batch::SOURCES], tables_gpu + k);
                         // SAFETY: the mapped table; the list has not run.
-                        table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
+                        table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0, 0, 0, 0, 0]) };
                     }
                     state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                     let at = if run == 0 { 0 } else { table.place(1, u64::from(i % 2048) * 32, 2).unwrap() };
@@ -3317,6 +3317,213 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let what = if run == 0 { "each clamped on its own".to_owned() } else { format!("a batch every {run}") };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
         }
+    }
+
+    #[test]
+    fn hardware_batch_packs_mesh_indirect_slices() {
+        let Some(host) = super::host() else {
+            eprintln!("no D3D12 host device for packed mesh indirect test");
+            return;
+        };
+        let _ = host.log_messages();
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let pass = make_from(&host.device, batch::SOURCE).expect("batched argument clamp");
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let dispatch_args = [
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                    UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 {
+                        RootParameterIndex: 0,
+                    },
+                },
+            },
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                ..Default::default()
+            },
+        ];
+        let mut dispatch_sig: Option<ID3D12CommandSignature> = None;
+        // SAFETY: valid indirect argument descriptors matching `worker.root`.
+        unsafe {
+            host.device
+                .CreateCommandSignature(
+                    &D3D12_COMMAND_SIGNATURE_DESC {
+                        ByteStride: 20,
+                        NumArgumentDescs: 2,
+                        pArgumentDescs: dispatch_args.as_ptr(),
+                        NodeMask: 0,
+                    },
+                    Some(&worker.root),
+                    &mut dispatch_sig,
+                )
+                .unwrap();
+        }
+        let dispatch_sig = dispatch_sig.unwrap();
+
+        let cap: u64 = 16 << 20;
+        let Some(mesh_scratch) = host.uav_buffer(cap) else {
+            return;
+        };
+        // SAFETY: live UAV buffer.
+        let mesh_gpu = unsafe { mesh_scratch.GetGPUVirtualAddress() };
+        let Some((src_buf, src_ptr)) = host.shared_buffer(256) else { return };
+        let Some((budget_buf, budget_ptr)) = host.shared_buffer(256) else { return };
+        let Some((jobs_buf, jobs_ptr)) = host.shared_buffer(batch::TABLE) else { return };
+        let Some((back_buf, back_ptr)) = host.shared_buffer(512) else { return };
+        let Some(dst) = host.uav_buffer(512) else { return };
+        let Some(hits_back) = host.read_back_buffer(256) else { return };
+        let records: [[u32; 3]; 3] = [[10, 1, 1], [320, 1, 1], [3000, 1, 1]];
+        // SAFETY: mapped CPU-accessible buffers before GPU execution.
+        let (src_gpu, budget_gpu, jobs_gpu) = unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::copy_nonoverlapping(records.as_ptr(), src_ptr.cast(), records.len());
+            (
+                src_buf.GetGPUVirtualAddress(),
+                budget_buf.GetGPUVirtualAddress(),
+                jobs_buf.GetGPUVirtualAddress(),
+            )
+        };
+        // SAFETY: mapped upload table.
+        let mut table = unsafe { batch::Table::new(jobs_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0]) };
+        table.set_mesh_scratch(mesh_gpu, cap);
+        let packed = batch::Record::MeshPacked {
+            vertices: 384,
+            group_blocks: 64,
+            wave_reset: false,
+        };
+        let packed_reset = batch::Record::MeshPacked {
+            vertices: 384,
+            group_blocks: 64,
+            wave_reset: true,
+        };
+        assert_eq!(table.place(1, 0, packed_reset), Some(0));
+        assert_eq!(
+            table.place(1, 0, packed),
+            Some(u64::from(batch::SLOT)),
+            "MeshPacked must not deduplicate"
+        );
+        assert_eq!(table.place(1, 12, packed), Some(2 * u64::from(batch::SLOT)));
+        assert_eq!(table.place(1, 24, packed), Some(3 * u64::from(batch::SLOT)));
+        assert_eq!(
+            table.place(1, 12, packed_reset),
+            Some(4 * u64::from(batch::SLOT))
+        );
+
+        batch::record(
+            &pass,
+            &list.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            [src_gpu; batch::SOURCES],
+            jobs_gpu,
+        );
+        // SAFETY: valid open list and live resources.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &mesh_scratch,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.list.SetComputeRootSignature(&worker.root);
+            list.list.SetPipelineState(&worker.pso);
+            list.list.ExecuteIndirect(&dispatch_sig, 1, &dst, 0, None, 0);
+            list.list
+                .ExecuteIndirect(&dispatch_sig, 1, &dst, u64::from(batch::SLOT), None, 0);
+            list.list.ResourceBarrier(&[
+                transition(
+                    &dst,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                transition(
+                    &mesh_scratch,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+            ]);
+            list.list.CopyBufferRegion(&back_buf, 0, &dst, 0, 512);
+            list.list.CopyBufferRegion(&hits_back, 0, &mesh_scratch, 0, 4);
+            list.list
+                .CopyBufferRegion(&hits_back, 4, &mesh_scratch, 10 * 64 * 256, 4);
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+
+        let read_addr = |words: &[u32]| u64::from(words[0]) | (u64::from(words[1]) << 32);
+        // SAFETY: list finished executing.
+        unsafe {
+            let s0 = std::slice::from_raw_parts(back_ptr.cast::<u32>(), 12);
+            let s1 =
+                std::slice::from_raw_parts(back_ptr.add(batch::SLOT as usize).cast::<u32>(), 12);
+            let s2 = std::slice::from_raw_parts(
+                back_ptr.add(2 * batch::SLOT as usize).cast::<u32>(),
+                12,
+            );
+            let s3 = std::slice::from_raw_parts(
+                back_ptr.add(3 * batch::SLOT as usize).cast::<u32>(),
+                12,
+            );
+            let s4 = std::slice::from_raw_parts(
+                back_ptr.add(4 * batch::SLOT as usize).cast::<u32>(),
+                12,
+            );
+            assert_eq!(read_addr(&s0[0..2]), mesh_gpu);
+            assert_eq!(&s0[2..5], &[10, 1, 1]);
+            assert_eq!(read_addr(&s0[6..8]), mesh_gpu);
+            assert_eq!(&s0[8..12], &[384, 10, 0, 0]);
+
+            let slice1_gpu = mesh_gpu + 10 * 64 * 256;
+            assert_eq!(read_addr(&s1[0..2]), slice1_gpu);
+            assert_eq!(&s1[2..5], &[10, 1, 1]);
+            assert_eq!(read_addr(&s1[6..8]), slice1_gpu);
+            assert_eq!(&s1[8..12], &[384, 10, 0, 0]);
+
+            let slice2_gpu = mesh_gpu + 20 * 64 * 256;
+            assert_eq!(read_addr(&s2[0..2]), slice2_gpu);
+            assert_eq!(&s2[2..5], &[320, 1, 1]);
+            assert_eq!(read_addr(&s2[6..8]), slice2_gpu);
+            assert_eq!(&s2[8..12], &[384, 320, 0, 0]);
+
+            // Job 3 overflows 16 MiB capacity: zeroed dispatch/draw, valid base VA kept.
+            assert_eq!(read_addr(&s3[0..2]), mesh_gpu);
+            assert_eq!(&s3[2..5], &[0, 0, 0]);
+            assert_eq!(read_addr(&s3[6..8]), mesh_gpu);
+            assert_eq!(&s3[8..12], &[384, 0, 0, 0]);
+
+            // Job 4 resets wave cursor back to 0: fits at base VA with 0 additional overflow.
+            assert_eq!(read_addr(&s4[0..2]), mesh_gpu);
+            assert_eq!(&s4[2..5], &[320, 1, 1]);
+            assert_eq!(read_addr(&s4[6..8]), mesh_gpu);
+            assert_eq!(&s4[8..12], &[384, 320, 0, 0]);
+
+            assert_eq!(
+                budget_ptr.cast::<u32>().add(5).read_volatile(),
+                1,
+                "expected 1 packed overflow"
+            );
+            assert_eq!(
+                budget_ptr.cast::<u32>().add(6).read_volatile(),
+                660,
+                "expected 10+10+320+320 groups"
+            );
+
+            let mut ptr = std::ptr::null_mut();
+            hits_back
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 8 }), Some(&mut ptr))
+                .unwrap();
+            let hits = std::slice::from_raw_parts(ptr.cast::<u32>(), 2);
+            assert_eq!(
+                hits,
+                &[10, 10],
+                "both non-deduped indirect dispatches must hit distinct slices"
+            );
+            hits_back.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+        eprintln!("hardware packed mesh indirect slices verified on GPU");
     }
 }
 

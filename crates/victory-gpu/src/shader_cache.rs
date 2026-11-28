@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, MeshExpansion, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -120,6 +120,85 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }
+}
+
+/// Expanded mesh translation (`cs_6_6` + `vs_6_6`), cached on disk when a shader cache is open.
+pub(crate) fn host_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, String> {
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_mesh_expansion(c).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else {
+        return translate(container);
+    };
+    struct Expand<F> {
+        translate: F,
+        ran: AtomicBool,
+    }
+    impl<F: Fn(&[u8]) -> Result<MeshExpansion, String> + Send + Sync> Converter for Expand<F> {
+        fn id(&self) -> &'static str {
+            "shader.mesh_expand"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+            self.ran.store(true, Ordering::Relaxed);
+            let m = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+            let cs = encode(&m.compute);
+            let vs = encode(&m.vertex);
+            let mut out = Vec::with_capacity(16 + cs.len() + vs.len());
+            out.extend_from_slice(b"VME1");
+            out.extend_from_slice(&m.bytes_per_group.to_le_bytes());
+            out.extend_from_slice(&m.vertices_per_group.to_le_bytes());
+            out.extend_from_slice(&(cs.len() as u32).to_le_bytes());
+            out.extend_from_slice(&cs);
+            out.extend_from_slice(&(vs.len() as u32).to_le_bytes());
+            out.extend_from_slice(&vs);
+            Ok(out)
+        }
+    }
+    let decode_expansion = |bytes: &[u8]| -> Option<MeshExpansion> {
+        if bytes.len() < 20 || &bytes[..4] != b"VME1" {
+            return None;
+        }
+        let bytes_per_group = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        let vertices_per_group = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let cs_len = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        let rest = bytes.get(16..)?;
+        let (cs_bytes, rest) = rest.split_at_checked(cs_len)?;
+        let vs_len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let vs_bytes = rest.get(4..4usize.checked_add(vs_len)?)?;
+        if 4 + vs_len != rest.len() {
+            return None;
+        }
+        Some(MeshExpansion {
+            compute: decode(cs_bytes)?,
+            vertex: decode(vs_bytes)?,
+            bytes_per_group,
+            vertices_per_group,
+        })
+    };
+    let input = [&build()[..], container].concat();
+    let converter = Expand {
+        translate,
+        ran: AtomicBool::new(false),
+    };
+    for _ in 0..2 {
+        let path = cache
+            .get_or_convert(&converter, &input)
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some(m) = std::fs::read(&path).ok().and_then(|b| decode_expansion(&b)) {
+            let counter = if converter.ran.load(Ordering::Relaxed) {
+                &MISSES
+            } else {
+                &HITS
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Ok(m);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    (converter.translate)(container)
 }
 
 /// The cache entry's converter: the build and the container in, the

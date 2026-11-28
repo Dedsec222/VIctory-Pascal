@@ -45,20 +45,64 @@ std::arch::global_asm!(
     ".globl victory_safe_put_failed",
     // rcx destination, rdx what was there, r8 what is to be there, r9 blocks
     // of eight dwords: stores the dwords in which the two differ, and no
-    // other byte. eax: whether all could be stored.
+    // other byte (pure SSE2: runs natively on pre-AVX2 CPUs such as i7-2600).
+    // eax: whether all could be stored.
     "victory_safe_put:",
     "test r9, r9",
     "jz 4f",
-    "vpcmpeqd ymm3, ymm3, ymm3",
     "2:",
-    "vmovdqu ymm1, ymmword ptr [r8]",
-    "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
-    "vmovmskps eax, ymm2",
-    "cmp eax, 255",
-    "je 3f",
-    "vpxor ymm2, ymm2, ymm3",
+    "movdqu xmm1, xmmword ptr [r8]",
+    "movdqu xmm2, xmmword ptr [rdx]",
+    "pcmpeqd xmm2, xmm1",
+    "movmskps eax, xmm2",
+    "movdqu xmm3, xmmword ptr [r8 + 16]",
+    "movdqu xmm4, xmmword ptr [rdx + 16]",
+    "pcmpeqd xmm4, xmm3",
+    "movmskps r10d, xmm4",
+    "shl r10d, 4",
+    "or eax, r10d",
+    "xor eax, 255",
+    "jz 3f",
     "victory_safe_put_at:",
-    "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
+    "test al, 1",
+    "jz 20f",
+    "mov r10d, dword ptr [r8]",
+    "mov dword ptr [rcx], r10d",
+    "20:",
+    "test al, 2",
+    "jz 21f",
+    "mov r10d, dword ptr [r8 + 4]",
+    "mov dword ptr [rcx + 4], r10d",
+    "21:",
+    "test al, 4",
+    "jz 22f",
+    "mov r10d, dword ptr [r8 + 8]",
+    "mov dword ptr [rcx + 8], r10d",
+    "22:",
+    "test al, 8",
+    "jz 23f",
+    "mov r10d, dword ptr [r8 + 12]",
+    "mov dword ptr [rcx + 12], r10d",
+    "23:",
+    "test al, 16",
+    "jz 24f",
+    "mov r10d, dword ptr [r8 + 16]",
+    "mov dword ptr [rcx + 16], r10d",
+    "24:",
+    "test al, 32",
+    "jz 25f",
+    "mov r10d, dword ptr [r8 + 20]",
+    "mov dword ptr [rcx + 20], r10d",
+    "25:",
+    "test al, 64",
+    "jz 26f",
+    "mov r10d, dword ptr [r8 + 24]",
+    "mov dword ptr [rcx + 24], r10d",
+    "26:",
+    "test al, 128",
+    "jz 3f",
+    "mov r10d, dword ptr [r8 + 28]",
+    "mov dword ptr [rcx + 28], r10d",
     "victory_safe_put_after:",
     "nop",
     "3:",
@@ -67,12 +111,10 @@ std::arch::global_asm!(
     "add r8, 32",
     "dec r9",
     "jnz 2b",
-    "vzeroupper",
     "4:",
     "mov eax, 1",
     "ret",
     "victory_safe_put_failed:",
-    "vzeroupper",
     "xor eax, eax",
     "ret",
     ".globl victory_safe_merge",
@@ -80,46 +122,89 @@ std::arch::global_asm!(
     ".globl victory_safe_merge_after",
     ".globl victory_safe_merge_failed",
     // rcx title memory, rdx what the card holds, r8 what it held when last
-    // looked at, r9 blocks of 32 bytes, fifth where the two counts go. Where
-    // a byte of the second differs from the third, it goes into title memory
-    // (as whole dwords, and only dwords that then differ from what is there)
-    // and into the third; each block of title memory is read just before it
-    // is written. rax: the blocks left when a page of title memory could not
-    // be read or written (0: all done). The counts: blocks in which the
-    // second and third differed, dwords stored in title memory.
+    // looked at, r9 blocks of 32 bytes, fifth where the two counts go.
+    // SSE4.1 + POPCNT implementation (compatible with Sandy Bridge / i7-2600).
     "victory_safe_merge:",
+    "mov qword ptr [rsp + 8], rsi",
     "xor r10d, r10d",
     "xor r11d, r11d",
     "test r9, r9",
     "jz 6f",
-    "vpcmpeqd ymm5, ymm5, ymm5",
     "2:",
-    "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
-    "vpmovmskb eax, ymm1",
+    "movdqu xmm1, xmmword ptr [rdx]",
+    "movdqu xmm0, xmmword ptr [r8]",
+    "pcmpeqb xmm0, xmm1",
+    "pmovmskb eax, xmm0",
+    "movdqu xmm2, xmmword ptr [rdx + 16]",
+    "movdqu xmm3, xmmword ptr [r8 + 16]",
+    "pcmpeqb xmm3, xmm2",
+    "pmovmskb esi, xmm3",
+    "shl esi, 16",
+    "or eax, esi",
     "cmp eax, -1",
     "je 5f",
     "victory_safe_merge_at:",
-    "vmovdqu ymm2, ymmword ptr [rcx]",
-    "vpblendvb ymm3, ymm0, ymm2, ymm1",
-    "vpcmpeqd ymm4, ymm3, ymm2",
-    "vmovmskps eax, ymm4",
-    "xor eax, 255",
+    "movdqu xmm4, xmmword ptr [rcx]",
+    "movdqa xmm5, xmm1",
+    "pblendvb xmm5, xmm4",
+    "pcmpeqd xmm4, xmm5",
+    "movmskps eax, xmm4",
+    "xor eax, 15",
+    "movdqa xmm0, xmm3",
+    "movdqu xmm4, xmmword ptr [rcx + 16]",
+    "movdqa xmm3, xmm2",
+    "pblendvb xmm3, xmm4",
+    "pcmpeqd xmm4, xmm3",
+    "movmskps esi, xmm4",
+    "xor esi, 15",
+    "shl esi, 4",
+    "or eax, esi",
     "jz 4f",
     "cmp eax, 255",
     "je 3f",
-    "vpxor ymm4, ymm4, ymm5",
-    "vpmaskmovd ymmword ptr [rcx], ymm4, ymm3",
+    "test al, 1",
+    "jz 30f",
+    "movd dword ptr [rcx], xmm5",
+    "30:",
+    "test al, 2",
+    "jz 31f",
+    "pextrd dword ptr [rcx + 4], xmm5, 1",
+    "31:",
+    "test al, 4",
+    "jz 32f",
+    "pextrd dword ptr [rcx + 8], xmm5, 2",
+    "32:",
+    "test al, 8",
+    "jz 33f",
+    "pextrd dword ptr [rcx + 12], xmm5, 3",
+    "33:",
+    "test al, 16",
+    "jz 34f",
+    "movd dword ptr [rcx + 16], xmm3",
+    "34:",
+    "test al, 32",
+    "jz 35f",
+    "pextrd dword ptr [rcx + 20], xmm3, 1",
+    "35:",
+    "test al, 64",
+    "jz 36f",
+    "pextrd dword ptr [rcx + 24], xmm3, 2",
+    "36:",
+    "test al, 128",
+    "jz 7f",
+    "pextrd dword ptr [rcx + 28], xmm3, 3",
     "jmp 7f",
     "3:",
-    "vmovdqu ymmword ptr [rcx], ymm3",
+    "movdqu xmmword ptr [rcx], xmm5",
+    "movdqu xmmword ptr [rcx + 16], xmm3",
     "victory_safe_merge_after:",
     "7:",
     "popcnt eax, eax",
     "add r11, rax",
     "4:",
     "inc r10",
-    "vmovdqu ymmword ptr [r8], ymm0",
+    "movdqu xmmword ptr [r8], xmm1",
+    "movdqu xmmword ptr [r8 + 16], xmm2",
     "5:",
     "add rcx, 32",
     "add rdx, 32",
@@ -128,7 +213,7 @@ std::arch::global_asm!(
     "jnz 2b",
     "6:",
     "victory_safe_merge_failed:",
-    "vzeroupper",
+    "mov rsi, qword ptr [rsp + 8]",
     "mov rax, qword ptr [rsp + 40]",
     "mov qword ptr [rax], r10",
     "mov qword ptr [rax + 8], r11",
@@ -249,18 +334,25 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
 /// # Safety
 /// Both are `len` bytes that can be read; the card may be writing them.
 pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256};
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm_or_si128, _mm_setzero_si128, _mm_testz_si128,
+        _mm_xor_si128, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256,
+        _mm256_testz_si256, _mm256_xor_si256,
+    };
     /// # Safety
-    /// [`differ`]'s; the processor has AVX2 (as the code above assumes).
+    /// [`differ`]'s; the processor has AVX2.
     #[target_feature(enable = "avx2")]
-    unsafe fn blocks(a: *const u8, b: *const u8, n: usize) -> bool {
+    unsafe fn blocks_avx2(a: *const u8, b: *const u8, n: usize) -> bool {
         let mut at = 0;
         while at < n {
             let mut any = _mm256_setzero_si256();
             for k in at..n.min(at + 4) {
                 // SAFETY: block `k`, inside both.
                 let (x, y) = unsafe {
-                    (_mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()), _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()))
+                    (
+                        _mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()),
+                        _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()),
+                    )
                 };
                 any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
             }
@@ -271,12 +363,47 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
         }
         false
     }
-    // SAFETY: the caller's.
-    if unsafe { blocks(a, b, len / 32) } {
-        return true;
+    /// # Safety
+    /// [`differ`]'s; the processor has SSE4.1 (e.g. Sandy Bridge i7-2600).
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn blocks_sse41(a: *const u8, b: *const u8, n16: usize) -> bool {
+        let mut at = 0;
+        while at < n16 {
+            let mut any = _mm_setzero_si128();
+            for k in at..n16.min(at + 4) {
+                // SAFETY: 16-byte block `k`, inside both.
+                let (x, y) = unsafe {
+                    (
+                        _mm_loadu_si128(a.add(k * 16).cast::<__m128i>()),
+                        _mm_loadu_si128(b.add(k * 16).cast::<__m128i>()),
+                    )
+                };
+                any = _mm_or_si128(any, _mm_xor_si128(x, y));
+            }
+            if _mm_testz_si128(any, any) == 0 {
+                return true;
+            }
+            at += 4;
+        }
+        false
     }
-    // SAFETY: the bytes behind the blocks.
-    (len / 32 * 32..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above; caller guarantees readable range.
+        if unsafe { blocks_avx2(a, b, len / 32) } {
+            return true;
+        }
+        return (len / 32 * 32..len)
+            .any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() });
+    }
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: SSE4.1 checked above; caller guarantees readable range.
+        if unsafe { blocks_sse41(a, b, len / 16) } {
+            return true;
+        }
+        return (len / 16 * 16..len)
+            .any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() });
+    }
+    (0..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
 }
 
 /// Puts `now` at `dst` where it differs from `was`, whole dwords (as `dst`

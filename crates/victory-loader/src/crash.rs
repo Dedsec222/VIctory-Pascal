@@ -72,6 +72,12 @@ pub fn log_crash(text: &str) {
 
 fn append_to_log(text: &str) {
     use std::io::Write;
+    if let Some(run_log) = std::env::var_os("VICTORY_LOG_FILE")
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(run_log)
+    {
+        let _ = writeln!(f, "{text}");
+        let _ = f.flush();
+    }
     let Some(file) = LOG.get() else { return };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -467,9 +473,18 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-    // an instruction of the console's CPU this one lacks: emulated, the title goes on
+    // Fast C++ pre-AVX2 `#UD` handler first (BMI1/BMI2/MOVBE/LZCNT/TZCNT/AVX2/FMA3/F16C)
+    // so hot unpatched `#UD` sites never pay 17 `VirtualQuery` syscalls in `console_insn::emulate`.
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+        unsafe extern "C" {
+            fn victory_isa_emulate(raw_info: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: `info` is the active `EXCEPTION_POINTERS` for a `#UD` fault.
+        let r = unsafe { victory_isa_emulate(info.cast()) };
+        if r != 0 {
+            return r;
+        }
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {

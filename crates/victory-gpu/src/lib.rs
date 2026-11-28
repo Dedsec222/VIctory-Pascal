@@ -15,8 +15,26 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// The Agility SDK loads only when the executable exports these two symbols; the
+// binary declares them in `apps/victory`, but a unit test is its own executable
+// and needs its own copy. `build.rs` exports them for test targets and stages
+// `D3D12Core.dll` at `deps/D3D12`, which is where `.\D3D12\` points from there.
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[unsafe(no_mangle)]
+pub static D3D12SDKVersion: u32 = 620;
+
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[unsafe(no_mangle)]
+pub static D3D12SDKPath: &[u8; 19] = b"..\\..\\..\\..\\D3D12\\\0";
+
 #[cfg(windows)]
 mod ambient;
+
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[used]
+#[unsafe(link_section = ".drectve")]
+static AGILITY_TEST_EXPORTS: [u8; b" /EXPORT:D3D12SDKVersion,DATA /EXPORT:D3D12SDKPath,DATA ".len()] =
+    *b" /EXPORT:D3D12SDKVersion,DATA /EXPORT:D3D12SDKPath,DATA ";
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -47,6 +65,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod lowspec;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -97,7 +117,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{last_failure_code, on_failure};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

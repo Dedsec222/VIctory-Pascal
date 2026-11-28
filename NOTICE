@@ -1,0 +1,22 @@
+# Notices
+
+This repository is a derivative of VIctory and is distributed under the GNU
+General Public License, version 3 (see `LICENSE`).
+
+Base projects, all GPL-3.0:
+
+- VIctory — https://github.com/Marvisak/VIctory
+- VIctory-LITE — https://github.com/vix0e0e/VIctory-LITE
+
+Code taken from other forks:
+
+- The portable mesh expansion (`crates/victory-shader/src/emit/mesh_expand.rs`
+  and its pipeline/draw integration) is ported from deVIant —
+  https://github.com/DanShag/deVIant
+- The ahead-of-time AVX1/SSE4.2 stub compiler
+  (`crates/victory-loader/cxx/isa_jit_patch.h`, `avx2_emulation.h`,
+  `bmi_emulation.h`, `cpu_emulation.h`) comes from the Leonida port —
+  https://github.com/ubiquitarianism/leonida
+
+Changes made in this repository are by robot00f, AI-assisted, and are listed in
+the commit history. No game files, keys, or extracted assets are included.

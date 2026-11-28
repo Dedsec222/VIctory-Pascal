@@ -160,6 +160,11 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     crate::copystat::recorded(started);
 }
 
+#[cfg(windows)]
+fn flush_mesh(this: This) {
+    with_state(this, |list, state| state.flush_mesh_batch(list));
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -279,7 +284,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i)
+            || host.aborted()
+            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0
+        {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -318,6 +326,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
+    flush_mesh(this);
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let Some(current) = list.host.as_ref() else {
         return;
@@ -656,8 +665,11 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
-        host.close();
+    {
+        flush_mesh(this);
+        if let Some(host) = host_list(this) {
+            host.close();
+        }
     }
     S_OK
 }
@@ -684,12 +696,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.host.as_ref().is_some_and(|h| h.aborted()) {
+            list.host = fresh_list();
+        } else if let Some(host) = list.host.as_ref() {
+            host.reset();
+        }
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset(pipeline);
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
@@ -778,40 +794,43 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && !barriers.is_null()
     {
-        if count > 0 {
-            with_state(this, |_, state| state.synced());
-        }
-        // SAFETY: the title passes `count` barriers.
-        let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        if !host.is_empty() {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+        flush_mesh(this);
+        if let Some(list) = host_list(this)
+            && !barriers.is_null()
+        {
+            if count > 0 {
+                with_state(this, |_, state| state.synced());
+            }
+            // SAFETY: the title passes `count` barriers.
+            let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            let mut host: Vec<Barrier> = barriers
+                .iter()
+                .filter_map(|b| host_barrier(list, b))
+                .collect();
+            // Buffers have host copies, not resources the barrier can name:
+            // a barrier on one waits for every shader write before it.
+            if barriers.iter().any(|b| {
+                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            }) {
+                host.push(UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+            if !host.is_empty() {
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                // SAFETY: the same layout; borrowed resource pointers, never
+                // released through this slice.
+                let host = unsafe {
+                    std::slice::from_raw_parts(
+                        host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        host.len(),
+                    )
+                };
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(host) };
+            }
         }
     }
     0
@@ -871,11 +890,14 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
-        && let Some(from) = buffer_range(src, src_offset, len)
     {
-        buffer_copy(this, list, to, from, len as usize);
+        flush_mesh(this);
+        if let Some(list) = host_list(this)
+            && let Some(to) = buffer_range(dst, dst_offset, len)
+            && let Some(from) = buffer_range(src, src_offset, len)
+        {
+            buffer_copy(this, list, to, from, len as usize);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -904,6 +926,7 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
+        flush_mesh(this);
         let Some(list) = host_list(this) else {
             return;
         };
@@ -997,6 +1020,7 @@ extern "system" fn copy_texture_region(
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
+        flush_mesh(this);
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(list), Some(&dst), Some(&src)) =
             (host_list(this), unsafe { dst.as_ref() }, unsafe {
@@ -1276,59 +1300,62 @@ extern "system" fn resolve(
     format: u32,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
-        )
     {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
-        const RESOLVE_DEST: u32 = 0x1000;
-        const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
-            return;
-        }
-        // Depth textures shaders also write: what they wrote, first.
-        list.twin_use(dst, false, true);
-        list.twin_use(src, false, false);
-        // As for a copy (`crate::tiles`).
-        crate::texture::card_writes(list, dst, to, Some(dst_sub));
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
-        crate::texture::host_written(dst);
-        #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
-        unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list1.ResolveSubresourceRegion(
-                    to,
-                    dst_sub,
-                    0,
-                    0,
-                    from,
-                    src_sub,
-                    Some(&rect),
-                    format,
-                    D3D12_RESOLVE_MODE_AVERAGE,
-                );
+        flush_mesh(this);
+        if let Some(list) = host_list(this)
+            && let (Some(to), Some(from)) = (
+                crate::resource::host_resource(dst),
+                crate::resource::host_resource(src),
+            )
+        {
+            use windows::Win32::Foundation::RECT;
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+            };
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+            use windows::core::Interface;
+            const RESOLVE_DEST: u32 = 0x1000;
+            const RESOLVE_SOURCE: u32 = 0x2000;
+            if unlike(dst, src) {
+                return;
+            }
+            // Depth textures shaders also write: what they wrote, first.
+            list.twin_use(dst, false, true);
+            list.twin_use(src, false, false);
+            // As for a copy (`crate::tiles`).
+            crate::texture::card_writes(list, dst, to, Some(dst_sub));
+            ensure_state(list, dst, RESOLVE_DEST);
+            ensure_state(list, src, RESOLVE_SOURCE);
+            crate::texture::host_written(dst);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+            // SAFETY: an open list and live textures; the region is inside both.
+            unsafe {
+                let (a, b) = (to.GetDesc(), from.GetDesc());
+                let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
+                if (a.Width, a.Height) == (b.Width, b.Height) {
+                    list.list
+                        .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+                    // The console clips a larger source to the destination.
+                    let rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: a.Width.min(b.Width) as i32,
+                        bottom: a.Height.min(b.Height) as i32,
+                    };
+                    list1.ResolveSubresourceRegion(
+                        to,
+                        dst_sub,
+                        0,
+                        0,
+                        from,
+                        src_sub,
+                        Some(&rect),
+                        format,
+                        D3D12_RESOLVE_MODE_AVERAGE,
+                    );
+                }
             }
         }
     }
@@ -1353,6 +1380,7 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
+        flush_mesh(this);
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
             return;
@@ -1404,6 +1432,7 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+        flush_mesh(this);
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
         else {
             return;
@@ -1441,23 +1470,26 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && dst != 0
-        && src != 0
     {
-        let len = len as usize;
-        if list.place_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.copied());
-            return;
-        }
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+        flush_mesh(this);
+        if let Some(list) = host_list(this)
+            && dst != 0
+            && src != 0
+        {
+            let len = len as usize;
+            if list.place_copy(dst as usize, src as usize, len) {
+                with_state(this, |_, state| state.copied());
+                return;
             }
-        });
+            list.defer(move || {
+                if crate::texture::committed(src as *const u8, len)
+                    && crate::texture::committed(dst as *const u8, len)
+                {
+                    // SAFETY: both ranges are committed title memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                }
+            });
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
@@ -1559,6 +1591,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
+        flush_mesh(this);
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -2117,9 +2150,12 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     }
     // The list is cut here, and the wait stands before what follows.
     #[cfg(windows)]
-    if crate::queue::cuts() {
-        cut(this, wait);
-        return;
+    {
+        flush_mesh(this);
+        if crate::queue::cuts() {
+            cut(this, wait);
+            return;
+        }
     }
     VALUE_WAITS
         .lock()
@@ -2148,15 +2184,17 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         }
     }
     #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    if count > 0 {
+        flush_mesh(this);
+        if let Some(list) = host_list(this) {
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            with_state(this, |_, state| state.synced());
+            // SAFETY: the same layout; no resource named.
+            let barrier =
+                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count);
@@ -2214,6 +2252,7 @@ fn value_written(this: This, address: u64, value: u64) {
         }
         // SAFETY: the title passes one of our lists; a list is recorded by
         // one thread at a time and is not submitted while it records.
+        flush_mesh(this);
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(current) = list.host.as_ref() else {
             return;
@@ -2244,9 +2283,12 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
-        list.defer_write(address as *mut u8, what, bytes);
-        return;
+    {
+        flush_mesh(this);
+        if let Some(list) = host_list(this) {
+            list.defer_write(address as *mut u8, what, bytes);
+            return;
+        }
     }
     let _ = this;
     // Without a host GPU nothing runs later: write now.

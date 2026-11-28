@@ -1,0 +1,15 @@
+[package]
+name = "isa-census"
+description = "Counts the instructions in a title image that a pre-Haswell host must emulate"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own workspace: the repository root does not list tools/* as members, and
+# this tool must build without touching the port's Cargo.lock.
+[workspace]
+
+[dependencies]
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }

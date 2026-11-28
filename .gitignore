@@ -77,3 +77,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+/logs/
+/agility_d3d12/
+/tools/*/target/

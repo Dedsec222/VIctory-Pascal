@@ -1456,11 +1456,12 @@ fn pressure_cap_on() -> bool {
 fn world_targets_active() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    // Menus and loading screens stay <= 250 MiB of render targets; the 3D
-    // intro/world starts above 350 MiB. Activating at 280 MiB keeps loading
-    // screens uncapped while preventing 1+ GiB of uncapped 2K/4K intro world
-    // textures from flooding 4 GB VRAM before the cap turns on.
-    targets >= (280 << 20)
+    // Menus and loading screens stay <= 96 MiB of render targets; the 3D
+    // intro/world starts above 140 MiB (or 350 MiB at unscaled 1080p).
+    // Using 128 MiB in lowspec mode ensures scaled 3D worlds still cap 2K/4K
+    // BC textures before Shared GPU memory spills into 16 GB system RAM.
+    let threshold = if crate::lowspec::enabled() { 128 << 20 } else { 280 << 20 };
+    targets >= threshold
 }
 
 /// Minimum mip level forced by `VICTORY_TEXTURE_MAX_DIM` / `VICTORY_TEXTURE_DROP_MIPS`

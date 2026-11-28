@@ -71,6 +71,18 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+#[cfg(windows)]
+pub(crate) fn retain(this: This) -> Option<windows::core::IUnknown> {
+    use windows::core::Interface;
+    if this.is_null() {
+        return None;
+    }
+    add_ref(this);
+    // SAFETY: our objects begin with the IUnknown vtable and now have an
+    // additional reference to hand to the wrapper.
+    Some(unsafe { windows::core::IUnknown::from_raw(this.cast_mut().cast()) })
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

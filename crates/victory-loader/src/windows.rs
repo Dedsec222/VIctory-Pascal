@@ -99,6 +99,21 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             crate::hooks::OWN_UPSCALER_ENV
         );
     }
+    // Ahead-of-time AVX1/x64 JIT rewrite for pre-Haswell CPUs (e.g. Intel i7-2600).
+    {
+        unsafe extern "C" {
+            fn victory_isa_patch_image(base: *mut u8, image_size: usize, module_name: *const i8);
+        }
+        let cname = CString::new(prepared.file_name()).unwrap_or_default();
+        // SAFETY: `loaded.base()..+size_of_image` is the freshly mapped image before any title code runs.
+        unsafe {
+            victory_isa_patch_image(
+                loaded.base() as *mut u8,
+                loaded.info.size_of_image as usize,
+                cname.as_ptr(),
+            );
+        }
+    }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -438,5 +453,18 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod f16c_tests {
+    #[test]
+    fn f16c_aot_stubs_match_ieee754_all_65536_halves() {
+        unsafe extern "C" {
+            fn victory_isa_selftest_f16c() -> i32;
+        }
+        // SAFETY: self-contained JIT test allocating and freeing its own RWX page.
+        let rc = unsafe { victory_isa_selftest_f16c() };
+        assert_eq!(rc, 0, "F16C AOT selftest failed with code {rc:#x}");
     }
 }

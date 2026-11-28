@@ -908,25 +908,48 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// HRESULT recorded by [`fail`]: actual `GetDeviceRemovedReason()` when the
+/// D3D12 device was removed, or `E_FAIL` (`0x80004005`) for host recording/API
+/// errors where the GPU device is still healthy (`S_OK`).
+static LAST_FAILURE_CODE: AtomicU32 = AtomicU32::new(0x8000_4005);
+
+/// Returns the HRESULT associated with the fatal host GPU failure.
+pub fn last_failure_code() -> u32 {
+    LAST_FAILURE_CODE.load(Ordering::Relaxed)
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
-/// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
-/// diagnostics build names the command).
+/// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` names the
+/// command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    let mut code: u32 = 0x8000_4005;
     if let Some(host) = host() {
         // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            text.push_str(&format!("; device removed: {e}"));
-            log_removal_context();
+        match unsafe { host.device.GetDeviceRemovedReason() } {
+            Err(e) => {
+                let hr = e.code().0 as u32;
+                if hr != 0 {
+                    code = hr;
+                } else {
+                    code = 0x887A_0005;
+                }
+                text.push_str(&format!("; device_removed=true ({e}, hr={code:#010x})"));
+                log_removal_context();
+            }
+            Ok(()) => {
+                text.push_str("; device_removed=false (GetDeviceRemovedReason=S_OK)");
+            }
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
-                "; a diagnostics build with VICTORY_D3D12_DEBUG=1 names the command",
+                "; set VICTORY_D3D12_DEBUG=1 to name the invalid D3D12 command",
             ),
             None => {}
         }
     }
+    LAST_FAILURE_CODE.store(code, Ordering::Relaxed);
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
@@ -958,15 +981,103 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Queries `D3D12Core.dll!D3D12GetInterface` directly from `.\D3D12\` beside the
+/// executable when Windows 10's inbox `D3D12GetDebugInterface` lacks System32
+/// Graphics Tools (`0x887A002D`).
+unsafe fn agility_get_interface<T: Interface>(clsid: &windows::core::GUID) -> Option<T> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let dir = std::env::current_exe().ok()?.parent()?.join("D3D12");
+    let wide = |p: std::path::PathBuf| -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    // SAFETY: loading our staged Microsoft Agility SDK DLLs next to `victory.exe`.
+    unsafe {
+        let _ = LoadLibraryW(wide(dir.join("d3d12SDKLayers.dll")).as_ptr());
+        let core = LoadLibraryW(wide(dir.join("D3D12Core.dll")).as_ptr());
+        if core.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(core, c"D3D12GetInterface".as_ptr().cast())?;
+        type GetInterfaceFn = unsafe extern "system" fn(
+            *const windows::core::GUID,
+            *const windows::core::GUID,
+            *mut *mut std::ffi::c_void,
+        ) -> windows::core::HRESULT;
+        let get_interface: GetInterfaceFn = std::mem::transmute(proc);
+        let mut raw = std::ptr::null_mut();
+        if get_interface(clsid, &T::IID, &mut raw).is_ok() && !raw.is_null() {
+            Some(T::from_raw(raw))
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn agility_debug_interface() -> Option<ID3D12Debug> {
+    const CLSID_D3D12_DEBUG: windows::core::GUID =
+        windows::core::GUID::from_u128(0xf2352aeb_dd84_49fe_b97b_a9dcfdfd1b4f);
+    // SAFETY: queries `ID3D12Debug` from Agility SDK `D3D12Core.dll`.
+    unsafe { agility_get_interface(&CLSID_D3D12_DEBUG) }
+}
+
+unsafe fn agility_dred_settings() -> Option<ID3D12DeviceRemovedExtendedDataSettings> {
+    const CLSID_D3D12_DRED: windows::core::GUID =
+        windows::core::GUID::from_u128(0x4a75bbc4_9ff4_4ad8_9f18_abae84dc5ff2);
+    // SAFETY: queries `ID3D12DeviceRemovedExtendedDataSettings` from Agility SDK `D3D12Core.dll`.
+    unsafe { agility_get_interface(&CLSID_D3D12_DRED) }
+}
+
+/// Filters out high-volume `INFO`/`MESSAGE` and benign clear-value mismatch
+/// chatter so `ID3D12InfoQueue` never overflows before a real `ERROR` is read.
+unsafe fn configure_info_queue(queue: &ID3D12InfoQueue) {
+    let mut severities = [
+        D3D12_MESSAGE_SEVERITY_INFO,
+        D3D12_MESSAGE_SEVERITY_MESSAGE,
+    ];
+    let mut ids = [
+        D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
+        D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE,
+    ];
+    let filter = D3D12_INFO_QUEUE_FILTER {
+        AllowList: D3D12_INFO_QUEUE_FILTER_DESC::default(),
+        DenyList: D3D12_INFO_QUEUE_FILTER_DESC {
+            NumCategories: 0,
+            pCategoryList: std::ptr::null_mut(),
+            NumSeverities: severities.len() as u32,
+            pSeverityList: severities.as_mut_ptr(),
+            NumIDs: ids.len() as u32,
+            pIDList: ids.as_mut_ptr(),
+        },
+    };
+    // SAFETY: valid stack slices passed synchronously to `ID3D12InfoQueue`.
+    unsafe {
+        let _ = queue.SetMessageCountLimit(4096);
+        let _ = queue.PushStorageFilter(&filter);
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
-        // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        // Support `VICTORY_D3D12_DEBUG=1` in both release and diagnostics builds,
+        // falling back to Agility SDK `D3D12\d3d12SDKLayers.dll` if Windows 10
+        // lacks the optional System32 Graphics Tools package.
+        let debug = crate::switch::on("VICTORY_D3D12_DEBUG");
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
-            match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
+            let mut got = D3D12GetDebugInterface(&mut layer);
+            if got.is_err() {
+                layer = agility_debug_interface();
+                if layer.is_some() {
+                    got = Ok(());
+                }
+            }
+            match got {
+                Ok(()) => {
+                    layer.iter().for_each(|l| l.EnableDebugLayer());
+                    tracing::info!("D3D12 debug layer enabled (VICTORY_D3D12_DEBUG=1)");
+                }
                 Err(e) => tracing::warn!(error = %e, "no D3D12 debug layer"),
             }
             // GPU-based validation (`VICTORY_D3D12_GBV`): out-of-range
@@ -991,9 +1102,10 @@ fn create() -> windows::core::Result<Host> {
         // faulting address), read when the device is removed.
         if dred_any() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-            if D3D12GetDebugInterface(&mut dred).is_ok()
-                && let Some(dred) = dred
-            {
+            if D3D12GetDebugInterface(&mut dred).is_err() || dred.is_none() {
+                dred = agility_dred_settings();
+            }
+            if let Some(dred) = dred {
                 if dred_on() || dred_light() {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
@@ -1016,7 +1128,7 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            device = Some(create_preferred_device()?);
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1056,9 +1168,21 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+        {
+            let bary = o3.BarycentricsSupported.as_bool();
+            tracing::info!(bary, "host SV_Barycentrics support");
+            victory_shader::emit::set_host_barycentrics(bary);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        if let Some(queue) = &messages {
+            configure_info_queue(queue);
+        }
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
@@ -1104,12 +1228,125 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// Checks whether a D3D12 device supports Shader Model 6.6 (and whether it also has hardware Mesh Shaders).
+unsafe fn device_sm66_and_mesh(device: &ID3D12Device) -> (bool, bool) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: each query writes its own structure of the given size.
+    unsafe {
+        let sm_ok = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
+            .is_ok()
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        let mesh_ok = sm_ok
+            && device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_ok()
+            && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        (sm_ok, mesh_ok)
+    }
+}
+
+/// Picks a high-performance hardware D3D12 adapter: prefers SM 6.6 + Mesh Shaders,
+/// then SM 6.6 discrete GPUs without Mesh Shaders (e.g. NVIDIA Pascal GTX 1050 Ti
+/// with Agility SDK 1.620), and lastly any hardware D3D12 adapter.
+unsafe fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
+    // SAFETY: standard DXGI/D3D12 adapter enumeration and device creation.
+    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+        let mut sm66_fallback: Option<(ID3D12Device, String, usize)> = None;
+        let mut fallback: Option<(ID3D12Device, String)> = None;
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        } {
+            idx += 1;
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let gpu = String::from_utf16_lossy(&desc.Description[..end]);
+            let mut dev: Option<ID3D12Device> = None;
+            if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_ok()
+                && let Some(dev) = dev
+            {
+                let (sm66, mesh) = unsafe { device_sm66_and_mesh(&dev) };
+                if mesh {
+                    tracing::warn!(
+                        gpu = %gpu,
+                        vram_mb = desc.DedicatedVideoMemory >> 20,
+                        "selected high-performance D3D12 GPU with Mesh Shaders + SM 6.6"
+                    );
+                    return Ok(dev);
+                }
+                if sm66 && sm66_fallback.is_none() {
+                    sm66_fallback = Some((dev, gpu, desc.DedicatedVideoMemory >> 20));
+                    continue;
+                }
+                if fallback.is_none() {
+                    fallback = Some((dev, gpu));
+                }
+            }
+        }
+        if let Some((dev, gpu, vram_mb)) = sm66_fallback {
+            tracing::warn!(
+                gpu = %gpu,
+                vram_mb,
+                "selected Pascal/SM 6.6 D3D12 GPU (no hardware Mesh Shaders; Barycentrics GS fallback active)"
+            );
+            return Ok(dev);
+        }
+        if let Some((dev, gpu)) = fallback {
+            tracing::error!(
+                gpu = %gpu,
+                "GPU does NOT support Shader Model 6.6; ensure D3D12\\D3D12Core.dll (Agility SDK 1.620) is beside victory.exe."
+            );
+            return Ok(dev);
+        }
+    }
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: fallback to default adapter.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)? };
+    device.ok_or_else(windows::core::Error::empty)
+}
+
 impl Host {
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+
+    /// Whether the host GPU supports hardware `SV_Barycentrics` (`false` on NVIDIA Pascal).
+    pub(crate) fn barycentrics(&self) -> bool {
+        static BARY: OnceLock<bool> = OnceLock::new();
+        *BARY.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS3,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            ok && options.BarycentricsSupported.as_bool()
+        })
     }
 }
 
@@ -1305,6 +1542,7 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    mesh_vertices: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -1315,6 +1553,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Set when `self.list.Close()` fails on a healthy device so submission and
+    /// recycling drop this broken list instead of crashing the whole session.
+    aborted: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1777,11 +2018,10 @@ fn record_twin_copy(
     }
 }
 
-/// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
-/// builds).
+/// Whether device-removed data is on (`VICTORY_D3D12_DRED`).
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
+    *ON.get_or_init(|| crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
 }
 
 /// Breadcrumbs and the faulting address, but no markers and no texts
@@ -1791,7 +2031,7 @@ pub(crate) fn dred_on() -> bool {
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
+        std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
     })
 }
 
@@ -1806,7 +2046,7 @@ pub(crate) fn dred_any() -> bool {
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
+        std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
     })
 }
 
@@ -4220,9 +4460,11 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_vertices: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                aborted: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5745,6 +5987,9 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
+            if list.aborted() {
+                continue;
+            }
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
@@ -5830,7 +6075,9 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    if from < to {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                    }
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -5885,8 +6132,10 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
-                self.card_sent();
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                    self.card_sent();
+                }
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
@@ -6399,10 +6648,51 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            let removed = host().and_then(|h| {
+                // SAFETY: plain device status query.
+                unsafe { h.device.GetDeviceRemovedReason() }.err()
+            });
+            if removed.is_some() {
+                fail(format_args!(
+                    "a host command list did not close ({e}): the host GPU device was removed"
+                ));
+            }
+            self.aborted.store(true, Ordering::Relaxed);
+            static FAILED_LISTS: AtomicU32 = AtomicU32::new(0);
+            let count = FAILED_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
+            let debug_msg = host().and_then(|h| h.log_messages());
+            if count <= 16 || count.is_multiple_of(64) {
+                let pipelines: Vec<String> = self
+                    .pipelines
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .take(12)
+                    .cloned()
+                    .collect();
+                #[cfg(feature = "diagnostics")]
+                let tail_notes: Vec<String> = {
+                    let n = self.notes.lock().unwrap_or_else(|p| p.into_inner());
+                    let skip = n.len().saturating_sub(12);
+                    n.iter().skip(skip).map(|(s, _)| s.clone()).collect()
+                };
+                #[cfg(not(feature = "diagnostics"))]
+                let tail_notes: Vec<String> = Vec::new();
+                tracing::error!(
+                    error = %e,
+                    failed_lists = count,
+                    device_removed = false,
+                    debug_layer = ?debug_msg,
+                    ?pipelines,
+                    ?tail_notes,
+                    "a host command list did not close (device_removed=false, GetDeviceRemovedReason=S_OK): invalid command recorded; dropping this list and continuing"
+                );
+            }
         }
+    }
+
+    pub(crate) fn aborted(&self) -> bool {
+        self.aborted.load(Ordering::Relaxed)
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -6453,6 +6743,9 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        *self.mesh_vertices.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
+        self.aborted.store(false, Ordering::Relaxed);
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -7153,7 +7446,7 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                for k in 0..7 {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -7188,7 +7481,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16, 20, 24].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -7229,7 +7522,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 24);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -7265,6 +7558,28 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// The buffer starts in COMMON and ends a draw VS-readable. A recording
+    /// that grows it still owns the former buffer until the list has run.
+    pub(crate) fn mesh_vertices(&self, size: u64) -> Option<ID3D12Resource> {
+        let mut slot = self.mesh_vertices.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((current, cap)) = &*slot
+            && *cap >= size
+        {
+            return Some(current.clone());
+        }
+        // A recording may ask for successively larger meshlets. Grow by
+        // powers of two so the buffers kept to its fence stay bounded.
+        let size = size.max(64 << 10).next_power_of_two();
+        let made = host()?.uav_buffer(size)?;
+        name(&made, || format!("expanded mesh {size:#x}"));
+        let old = slot.replace((made.clone(), size));
+        drop(slot);
+        if let Some((buffer, _)) = old {
+            self.keep(&buffer);
+        }
+        Some(made)
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer

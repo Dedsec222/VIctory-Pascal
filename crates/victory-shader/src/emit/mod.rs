@@ -80,6 +80,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod bary_gs;
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
@@ -91,6 +92,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+mod mesh_expand;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -116,9 +118,13 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bary_gs::bary_fallback_gs;
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{
+    host_barycentrics, host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna,
+};
+pub use mesh_expand::{MeshExpansion, SLOT_MESH_DATA};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -402,6 +408,28 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+    with_program(container, emit)
+}
+
+/// Translate a mesh program to a compute meshlet writer and a vertex puller.
+/// The caller binds the same buffer as UAV for compute and vertex SRV for
+/// raster, transitions it between the two, and draws the returned number
+/// of vertices with one instance per compute group, both starting at zero.
+pub fn translate_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, ShaderError> {
+    with_program(container, emit_mesh_expansion)
+}
+
+fn with_program<T>(
+    container: &[u8],
+    run: impl FnOnce(
+        &Container,
+        &NativeProgram,
+        &ir::Program,
+        &structure::Structured,
+        &io::Io,
+        &resource::Resources,
+    ) -> Result<T, ShaderError>,
+) -> Result<T, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -426,7 +454,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    run(&c, &native, &p, &st, &io, &res)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -795,6 +823,62 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let l = lower::lower(&emission_parts(c, native, p, st, io, res)?)?;
+    let wave_size = l.wave_size;
+    Ok((host_shader(native.stage, res, l), wave_size))
+}
+
+pub fn emit_mesh_expansion(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<MeshExpansion, ShaderError> {
+    let parts = emission_parts(c, native, p, st, io, res)?;
+    if !parts.inputs.is_empty() {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "mesh expansion with an incompatible input signature",
+        });
+    }
+    // Layout entries include table ranges, several of which can name one
+    // root slot. Only the descriptor lowered to this raw root UAV could
+    // share the register we write for the expansion.
+    if native.layout.iter().any(|root| {
+        root.slot == SLOT_MESH_DATA
+            && root.root == RootType::Descriptor
+            && native
+                .used
+                .iter()
+                .find(|used| used.user_data == root.user_data)
+                .is_some_and(|used| used.kind == crate::native::ResourceType::Uav)
+    }) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "mesh expansion root UAV register in use",
+        });
+    }
+    let layout = mesh_expand::Layout::new(&native.io, &parts.outputs, &parts.prims)?;
+    let compute = host_shader(HwStage::Cs, res, lower::expand_mesh(&parts, layout)?);
+    let vertex = mesh_expand::vertex_shader(layout, parts.outputs);
+    Ok(MeshExpansion {
+        compute,
+        vertex,
+        bytes_per_group: layout.bytes_per_group,
+        vertices_per_group: layout.primitives * 3,
+    })
+}
+
+fn emission_parts<'a>(
+    c: &Container,
+    native: &'a NativeProgram,
+    p: &'a ir::Program,
+    st: &'a structure::Structured,
+    io: &'a io::Io,
+    res: &'a resource::Resources,
+) -> Result<lower::Parts<'a>, ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -803,6 +887,9 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel && !lower::host_barycentrics() {
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
@@ -858,7 +945,7 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    Ok(lower::Parts {
         native,
         p,
         st,
@@ -868,10 +955,12 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
-    let wave_size = l.wave_size;
-    let shader = HostShader {
-        stage: native.stage,
+    })
+}
+
+fn host_shader(stage: HwStage, res: &resource::Resources, l: lower::Lowered) -> HostShader {
+    HostShader {
+        stage,
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -891,8 +980,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
-    };
-    Ok((shader, wave_size))
+    }
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed
@@ -1878,6 +1966,21 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_program(prim, reach, emit)
+    }
+
+    fn triangle_mesh_program<T>(
+        prim: u32,
+        reach: f32,
+        run: impl FnOnce(
+            &Container,
+            &NativeProgram,
+            &ir::Program,
+            &structure::Structured,
+            &io::Io,
+            &resource::Resources,
+        ) -> Result<T, ShaderError>,
+    ) -> Result<T, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -1939,7 +2042,311 @@ mod tests {
         let st = structure::structure(&p)?;
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        run(&c, &native, &p, &st, &io, &res)
+    }
+
+    #[test]
+    fn mesh_expansion_checks_the_uav_slot_instead_of_layout_length() {
+        use crate::native::{ResourceType, RootParam, UsedResource};
+
+        triangle_mesh_program(TRIANGLE, 4.0, |c, native, p, st, io, res| {
+            let mut native = native.clone();
+            let range = RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: SLOT_MESH_DATA,
+            };
+            native.layout = vec![range; 252];
+            assert!(emit_mesh_expansion(c, &native, p, st, io, res).is_ok());
+            native
+                .layout
+                .push(RootParam { root: RootType::Descriptor, ..range });
+            native.used.push(UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 4,
+                user_data: range.user_data,
+                slot: range.slot,
+            });
+            assert!(matches!(
+                emit_mesh_expansion(c, &native, p, st, io, res),
+                Err(ShaderError::Unsupported {
+                    what: "mesh expansion root UAV register in use",
+                    ..
+                })
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn mesh_expansion_validates_and_draws_on_pascal_hardware() {
+        use super::host::Host;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ps = constant_color();
+        for (indices, lit) in [
+            (TRIANGLE, true),
+            (TRIANGLE | EDGE_FLAGS, true),
+            (TRIANGLE | CULL, false),
+            (TRIANGLE | (1 << 25), false),
+        ] {
+            let m = triangle_mesh_program(indices, 4.0, emit_mesh_expansion).unwrap();
+            if let Ok(mut v) =
+                super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+            {
+                v.validate(&mut m.compute.dxil.clone()).unwrap();
+                v.validate(&mut m.vertex.dxil.clone()).unwrap();
+            }
+            assert_eq!((m.bytes_per_group, m.vertices_per_group), (768, 96));
+            let cs_root = host
+                .root_signature_for(&[(&m.compute, D3D12_SHADER_VISIBILITY_ALL)])
+                .unwrap();
+            let gfx_root = host
+                .root_signature_for(&[(&m.vertex, D3D12_SHADER_VISIBILITY_VERTEX)])
+                .unwrap();
+            let gfx_pso = host.pipeline_with(&gfx_root, &m.vertex.dxil, &ps).unwrap();
+            // SAFETY: valid compute PSO description and D3D12 execution on our test device.
+            unsafe {
+                let cs_pso: ID3D12PipelineState = host
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&cs_root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: m.compute.dxil.as_ptr().cast(),
+                            BytecodeLength: m.compute.dxil.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let mut scratch: Option<ID3D12Resource> = None;
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 4096,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                        &mut scratch,
+                    )
+                    .unwrap();
+                let scratch = scratch.unwrap();
+                let scratch_gpu = scratch.GetGPUVirtualAddress();
+
+                let mut rt: Option<ID3D12Resource> = None;
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 4,
+                            Height: 4,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        Some(&D3D12_CLEAR_VALUE {
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] },
+                        }),
+                        &mut rt,
+                    )
+                    .unwrap();
+                let rt = rt.unwrap();
+                let rtv_heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                host.device.CreateRenderTargetView(&rt, None, rtv);
+
+                let mut rb: Option<ID3D12Resource> = None;
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_READBACK,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 1024,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut rb,
+                    )
+                    .unwrap();
+                let rb = rb.unwrap();
+
+                let alloc: ID3D12CommandAllocator = host
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .unwrap();
+                let list: ID3D12GraphicsCommandList = host
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .unwrap();
+                let cbv_heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 4,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let smp_heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        NumDescriptors: 4,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                list.SetDescriptorHeaps(&[Some(cbv_heap), Some(smp_heap)]);
+                list.SetComputeRootSignature(&cs_root);
+                list.SetPipelineState(&cs_pso);
+                list.SetComputeRootUnorderedAccessView(0, scratch_gpu);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(scratch.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        }),
+                    },
+                }]);
+                list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: 4.0,
+                    Height: 4.0,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 4, bottom: 4 }]);
+                list.SetGraphicsRootSignature(&gfx_root);
+                list.SetPipelineState(&gfx_pso);
+                list.SetGraphicsRootShaderResourceView(0, scratch_gpu);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.DrawInstanced(m.vertices_per_group, 1, 0, 0);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(rt.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        }),
+                    },
+                }]);
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&rb),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                Width: 4,
+                                Height: 4,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&rt),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                list.Close().unwrap();
+
+                let queue: ID3D12CommandQueue = host
+                    .device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, 1).unwrap();
+                fence
+                    .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+                    .unwrap();
+
+                let mut ptr = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).unwrap();
+                let pixel = *ptr.cast::<[f32; 4]>();
+                rb.Unmap(0, None);
+                let wanted = if lit { [1.0, 0.5, 0.25, 1.0] } else { [0.0; 4] };
+                assert_eq!(pixel, wanted, "mesh indices {indices:#x}");
+            }
+        }
+        eprintln!("Pascal hardware drew and culled expanded meshlets via CS + VS");
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
