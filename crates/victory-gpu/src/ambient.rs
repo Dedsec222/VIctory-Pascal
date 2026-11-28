@@ -270,13 +270,35 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// Compact GI grid (`32x18` cells, `80x45` harmonic points, `6` AO depth taps:
+/// 16x fewer `gather` iterations and 2x fewer AO taps in `raise`) for low-end
+/// GPUs (`VICTORY_AMBIENT_FAST=1`, auto-enabled with `VICTORY_LOW_SPEC=1`
+/// unless explicitly set to `0`).
+fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_AMBIENT_FAST").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::lowspec::enabled(),
+    })
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#ifdef AMBIENT_FAST
+#define CX 32
+#define CY 18
+#define PX 80
+#define PY 45
+#define AO_TAPS 6
+#else
 #define CX 64
 #define CY 36
-#define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#define AO_TAPS 12
+#endif
+#define CELLS (CX * CY)
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -306,6 +328,7 @@ RWTexture2D<float3> radiance : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= CX || at.y >= CY) return;
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
@@ -339,6 +362,7 @@ void mean() {
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= CX || at.y >= CY) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
@@ -505,7 +529,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 12;
+        const int N = AO_TAPS;
         float inv_r2 = rcp(radius * radius);
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
@@ -578,10 +602,19 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
-/// Bytes of the cells' buffer and of the points'.
-const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+/// Grid dimensions and UAV buffer sizes for full vs fast (`VICTORY_AMBIENT_FAST`) mode.
+fn grid(fast: bool) -> (u32, u32, u32, u32) {
+    if fast { (32, 18, 80, 45) } else { (64, 36, 160, 90) }
+}
+
+fn cell_bytes(cx: u32, cy: u32) -> u64 {
+    let cells = u64::from(cx) * u64::from(cy);
+    (2 * cells + 1 + 25 * cells) * 16
+}
+
+fn point_bytes(px: u32, py: u32) -> u64 {
+    u64::from(px) * u64::from(py) * 48
+}
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -594,16 +627,20 @@ struct Pass {
     reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    cell_groups: [u32; 2],
+    point_groups: [u32; 2],
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(device: &ID3D12Device, fast: bool, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    let (cx, cy, px, py) = grid(fast);
+    let prefix = if fast { "#define AMBIENT_FAST\n" } else { "" };
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("{prefix}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -634,8 +671,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
-        cells: made(CELL_BYTES)?,
-        points: made(POINT_BYTES)?,
+        cells: made(cell_bytes(cx, cy))?,
+        points: made(point_bytes(px, py))?,
+        cell_groups: [cx.div_ceil(8), cy.div_ceil(4)],
+        point_groups: [px.div_ceil(8), py.div_ceil(8)],
     })
 }
 
@@ -643,7 +682,11 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        let is_fast = fast();
+        if is_fast {
+            tracing::info!("ambient GI fast grid active (32x18 cells, 80x45 points, 6 AO taps)");
+        }
+        make(&host.device, is_fast, |bytes| host.uav_buffer(bytes))
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -848,12 +891,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             *last = (list_id, frame, views.depth_size);
             drop(last);
-            run(&pass.place, 8, 9, 1);
-            run(&pass.gather, 20, 12, 1);
+            run(&pass.place, pass.cell_groups[0], pass.cell_groups[1], 1);
+            run(&pass.gather, pass.point_groups[0], pass.point_groups[1], 1);
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                run(&pass.keep, pass.cell_groups[0], pass.cell_groups[1], 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
@@ -911,12 +954,15 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
     }
 
-    /// The passes compile with the system's compiler and the host takes them.
+    /// Both full and fast (`VICTORY_AMBIENT_FAST`) passes compile and build on the host GPU.
     #[test]
     fn the_passes_build() {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let full = make(&host.device, false, |bytes| host.uav_buffer(bytes)).expect("full passes");
+        assert_eq!((full.cell_groups, full.point_groups), ([8, 9], [20, 12]));
+        let fast = make(&host.device, true, |bytes| host.uav_buffer(bytes)).expect("fast passes");
+        assert_eq!((fast.cell_groups, fast.point_groups), ([4, 5], [10, 6]));
     }
 }
