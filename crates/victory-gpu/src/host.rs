@@ -490,11 +490,16 @@ fn sweep_now() {
     crate::book::check();
     crate::residency::refresh();
     let pressured = crate::residency::pressured();
+    let video_memory = host().and_then(|h| h.video_memory());
+    let vram_pressured = video_memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 10 * 9);
     if pressured {
         trim_spare_chunks();
     }
+    if pressured || vram_pressured {
+        trim_batch_spare();
+    }
     let incremental = sweep_async() && !pressured;
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::room(video_memory);
     if incremental { std::thread::yield_now(); }
     crate::pipeline::trim_library();
     if incremental { std::thread::yield_now(); }
@@ -2344,6 +2349,54 @@ fn trim_spare_chunks() {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    drop(freed);
+}
+
+/// Device-local scratch buffers for batched indirect clamps (`HostList::batch_place`)
+/// returned by idle command lists on [`HostList::reset`]. Keeping them in a small
+/// shared pool (<= 6 MiB across all lists) avoids each of 1,300+ live lists
+/// permanently hoarding dozens of 96 KiB VRAM buffers (which leaked ~3 GB on 4 GB
+/// Pascal GPUs when indirect batches split frequently).
+const BATCH_SPARE_MOST: usize = 64;
+
+struct BatchSpare(Vec<ID3D12Resource>);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for BatchSpare {}
+
+static BATCH_SPARE: Mutex<BatchSpare> = Mutex::new(BatchSpare(Vec::new()));
+
+fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
+    if let Some(reused) = BATCH_SPARE.lock().unwrap_or_else(|e| e.into_inner()).0.pop() {
+        return Some(reused);
+    }
+    let made = host()?.uav_buffer(size)?;
+    name(&made, || format!("indirect batches {size:#x}"));
+    Some(made)
+}
+
+fn give_batch_buffers(mut buffers: Vec<ID3D12Resource>, reuse: bool) {
+    if buffers.is_empty() {
+        return;
+    }
+    if !reuse || crate::residency::critical_commit() {
+        drop(buffers);
+        return;
+    }
+    let overflow = {
+        let mut spare = BATCH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let room = BATCH_SPARE_MOST.saturating_sub(spare.0.len());
+        let take = room.min(buffers.len());
+        spare.0.extend(buffers.drain(..take));
+        buffers
+    };
+    drop(overflow);
+}
+
+fn trim_batch_spare() {
+    let freed = {
+        let mut spare = BATCH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut spare.0)
+    };
     drop(freed);
 }
 
@@ -6759,8 +6812,13 @@ impl HostList {
             }
         }
         *self.mesh_vertices.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
-        self.aborted.store(false, Ordering::Relaxed);
+        let was_aborted = self.aborted.swap(false, Ordering::Relaxed);
+        let batch_buffers = {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            args.1 = 0;
+            std::mem::take(&mut args.0)
+        };
+        give_batch_buffers(batch_buffers, !was_aborted);
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -7607,8 +7665,7 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
+            let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
         args.1 += 1;
@@ -11122,6 +11179,40 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn batch_args_recycle_through_spare_pool_on_reset() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+        use windows::core::Interface;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let list = host.new_list().expect("host list");
+        let mut first_ptrs = std::collections::HashSet::new();
+        for _ in 0..(super::BATCHES + 1) {
+            let (buf, _, _) = list.batch_place().expect("batch place");
+            first_ptrs.insert(buf.as_raw() as usize);
+        }
+        assert_eq!(first_ptrs.len(), 2, "BATCHES + 1 spans two 96 KiB scratch buffers");
+        list.close();
+        assert!(!list.aborted(), "closed cleanly with D3D12 debug layer");
+        list.reset();
+        assert!(
+            list.batch_args.lock().unwrap().0.is_empty(),
+            "idle HostList holds zero batch_args buffers after reset"
+        );
+        // Next recording reuses buffers from BATCH_SPARE without leaking new VRAM.
+        let (reused, _, state) = list.batch_place().expect("reused batch place");
+        assert_eq!(state, D3D12_RESOURCE_STATE_COMMON);
+        assert!(
+            first_ptrs.contains(&(reused.as_raw() as usize)),
+            "reused buffer came straight from BATCH_SPARE"
+        );
+        list.close();
+        list.reset();
+        super::trim_batch_spare();
     }
 }
 
