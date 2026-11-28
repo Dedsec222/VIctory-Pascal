@@ -2,6 +2,11 @@
 setlocal EnableExtensions DisableDelayedExpansion
 title VIctory Pascal (GTX 1050 Ti 4 GB + i7-2600 + 16 GB RAM)
 
+if /i "%~1"=="timing" (
+    echo [VIctory Pascal] Modo perfilador GPU activo ^(VICTORY_GPU_TIMING=1^): medira el Top 40 de shaders mas lentos en el log.
+    set "VICTORY_GPU_TIMING=1"
+)
+
 set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 
@@ -82,11 +87,11 @@ set "VICTORY_MESH_EXPANSION=1"
 set "VICTORY_MESH_EXPANSION_MB=48"
 set "VICTORY_MESH_BATCH=1"
 
-rem --- Salida nativa 1280x720 (2.25x menos pixeles de post-proceso/iluminacion que 1080p) + Escala 3D 0.5 (640x360; 0.6=768x432) ---
+rem --- Salida nativa 1280x720 + Escala 3D 0.6 (768x432 multiplo exacto de 16, evita aspecto borroso/pintura; 0.5=640x360) ---
 set "VICTORY_OUTPUT=1280x720"
 set "VICTORY_DISPLAY_MODE=1280x720"
 set "VICTORY_WINDOW_MAX=1280x720"
-set "VICTORY_RENDER_SCALE=0.5"
+set "VICTORY_RENDER_SCALE=0.6"
 set "VICTORY_OWN_UPSCALER=1"
 set "VICTORY_TEXTURE_MAX_DIM=512"
 set "VICTORY_TEXTURE_MAX_DIM_AUX=256"
@@ -94,15 +99,16 @@ set "VICTORY_TEXTURE_DROP_MIPS=0"
 set "VICTORY_TEXTURE_PRESSURE_CAP=1"
 set "VICTORY_TEXTURE_KEEP=0"
 set "VICTORY_TEXTURE_ROOM_PERCENT=90"
-set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1408"
+set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024"
 
-rem --- Control estricto de 16 GB RAM DDR3 / WDDM Shared y Pool de 4 MiB (VIctory-LITE v5/v5.1) ---
-set "VICTORY_CARD_BUFFERS_MB=128"
+rem --- Control estricto de 16 GB RAM / WDDM Shared (<7.5 GB) + aprovechar GDDR5 libre en lugar de PCIe 2.0 ---
+set "VICTORY_CARD_BUFFERS_MB=256"
 set "VICTORY_CARD_BUFFERS_MIN_KB=64"
-set "VICTORY_CARD_WINDOWS_MB=0"
+set "VICTORY_CARD_WINDOWS_MB=384"
 set "VICTORY_MEMORY_CARD_MB=0"
-set "VICTORY_WINDOW_KB=1024"
-set "VICTORY_WINDOW_IDLE_MS=1500"
+set "VICTORY_WINDOW_KB=512"
+set "VICTORY_WINDOW_TAILS=1"
+set "VICTORY_WINDOW_IDLE_MS=800"
 set "VICTORY_SEND_SPARE_MB=16"
 set "VICTORY_POOL_BLOCK_MB=4"
 set "VICTORY_TARGET_SWEEP=1"
@@ -173,7 +179,7 @@ set "VICTORY_AMBIENT_AIR=1.0"
 set "VICTORY_AMBIENT_MOST=2.5"
 set "VICTORY_AMBIENT_SPECULAR=0"
 set "VICTORY_SHADOW_LIFT=0.65"
-set "VICTORY_SHARPEN=0.35"
+set "VICTORY_SHARPEN=0.55"
 
 rem --- Diagnostico D3D12 apagado por defecto para no perder 50-70% de FPS (usar =1 / =light para depurar) ---
 if not defined VICTORY_LOG set "VICTORY_LOG=info"
