@@ -5,15 +5,34 @@ title VIctory Pascal (GTX 1050 Ti 4 GB + i7-2600 + 16 GB RAM)
 set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 
-if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=D:\leonida-ssd\game"
+if not defined VICTORY_GAME_DIR (
+    if exist "D:\leonida-ssd\game\game_scarlett_master.exe" set "VICTORY_GAME_DIR=D:\leonida-ssd\game"
+)
+if not defined VICTORY_GAME_DIR (
+    echo [ERROR] Defini VICTORY_GAME_DIR apuntando a la carpeta del juego.
+    pause
+    exit /b 1
+)
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
     echo [ERROR] No se encontro "%VICTORY_GAME_DIR%\game_scarlett_master.exe".
     pause
     exit /b 1
 )
 
-if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=D:\leonida-ssd\victory-cache"
-if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=D:\leonida-ssd\victory-data"
+if not defined VICTORY_CACHE_DIR (
+    if exist "D:\leonida-ssd" (
+        set "VICTORY_CACHE_DIR=D:\leonida-ssd\victory-cache"
+    ) else (
+        set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory-Pascal\cache"
+    )
+)
+if not defined VICTORY_DATA_DIR (
+    if exist "D:\leonida-ssd" (
+        set "VICTORY_DATA_DIR=D:\leonida-ssd\victory-data"
+    ) else (
+        set "VICTORY_DATA_DIR=%LOCALAPPDATA%\VIctory-Pascal\data"
+    )
+)
 if not exist "%VICTORY_CACHE_DIR%" mkdir "%VICTORY_CACHE_DIR%"
 if not exist "%VICTORY_DATA_DIR%" mkdir "%VICTORY_DATA_DIR%"
 if not exist "%ROOT_DIR%\logs" mkdir "%ROOT_DIR%\logs"
@@ -125,9 +144,10 @@ set "VICTORY_AMBIENT_SPECULAR=0.5"
 set "VICTORY_SHADOW_LIFT=0.0"
 set "VICTORY_SHARPEN=0.45"
 
+rem --- Diagnostico D3D12 apagado por defecto para no perder 50-70% de FPS (usar =1 / =light para depurar) ---
 if not defined VICTORY_LOG set "VICTORY_LOG=info"
-if not defined VICTORY_D3D12_DEBUG set "VICTORY_D3D12_DEBUG=1"
-if not defined VICTORY_D3D12_DRED set "VICTORY_D3D12_DRED=light"
+if not defined VICTORY_D3D12_DEBUG set "VICTORY_D3D12_DEBUG=0"
+if not defined VICTORY_D3D12_DRED set "VICTORY_D3D12_DRED=0"
 
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "TS=%%I"
 set "LOGFILE=%ROOT_DIR%\logs\victory_%TS%.log"
@@ -138,7 +158,7 @@ set "VICTORY_LOG_FILE=%LOGFILE%"
     echo  VIctory Pascal - GTX 1050 Ti ^(4 GB^) + Intel Core i7-2600 + SSD Cache
     echo  Juego : %VICTORY_GAME_DIR%\game_scarlett_master.exe
     echo  Cache : %VICTORY_CACHE_DIR%
-    echo  Log   : %LOGFILE% ^(UTF-8 directo sin cortes + D3D12 Debug + DRED light^)
+    echo  Log   : %LOGFILE% ^(UTF-8 directo sin cortes^)
     echo ============================================================================
 ) > "%LOGFILE%"
 
