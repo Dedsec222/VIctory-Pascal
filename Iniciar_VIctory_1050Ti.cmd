@@ -3,8 +3,9 @@ setlocal EnableExtensions DisableDelayedExpansion
 title VIctory Pascal (GTX 1050 Ti 4 GB + i7-2600 + 16 GB RAM)
 
 if /i "%~1"=="timing" (
-    echo [VIctory Pascal] Modo perfilador GPU activo ^(VICTORY_GPU_TIMING=1 + VICTORY_LOG=info^): medira el Top 40 de shaders mas lentos en el log.
+    echo [VIctory Pascal] Modo perfilador GPU activo ^(VICTORY_GPU_TIMING=1 + VICTORY_D3D12_DRED=1 + VICTORY_LOG=info^): medira el Top 40 de shaders mas lentos en el log.
     set "VICTORY_GPU_TIMING=1"
+    set "VICTORY_D3D12_DRED=1"
     set "VICTORY_LOG=info"
 )
 
