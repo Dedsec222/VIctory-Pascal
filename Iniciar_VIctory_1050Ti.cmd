@@ -3,8 +3,9 @@ setlocal EnableExtensions DisableDelayedExpansion
 title VIctory Pascal (GTX 1050 Ti 4 GB + i7-2600 + 16 GB RAM)
 
 if /i "%~1"=="timing" (
-    echo [VIctory Pascal] Modo perfilador GPU activo ^(VICTORY_GPU_TIMING=1^): medira el Top 40 de shaders mas lentos en el log.
+    echo [VIctory Pascal] Modo perfilador GPU activo ^(VICTORY_GPU_TIMING=1 + VICTORY_LOG=info^): medira el Top 40 de shaders mas lentos en el log.
     set "VICTORY_GPU_TIMING=1"
+    set "VICTORY_LOG=info"
 )
 
 set "ROOT_DIR=%~dp0"
@@ -101,10 +102,10 @@ set "VICTORY_TEXTURE_KEEP=0"
 set "VICTORY_TEXTURE_ROOM_PERCENT=90"
 set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024"
 
-rem --- Control estricto de 16 GB RAM / WDDM Shared (<7.5 GB) + aprovechar GDDR5 libre en lugar de PCIe 2.0 ---
-set "VICTORY_CARD_BUFFERS_MB=256"
+rem --- Control estricto de 16 GB RAM / WDDM Shared (<4 GB) sin sobrecargar CPU con ventanas en GPU ---
+set "VICTORY_CARD_BUFFERS_MB=128"
 set "VICTORY_CARD_BUFFERS_MIN_KB=64"
-set "VICTORY_CARD_WINDOWS_MB=384"
+set "VICTORY_CARD_WINDOWS_MB=0"
 set "VICTORY_MEMORY_CARD_MB=0"
 set "VICTORY_WINDOW_KB=512"
 set "VICTORY_WINDOW_TAILS=1"
@@ -181,8 +182,8 @@ set "VICTORY_AMBIENT_SPECULAR=0"
 set "VICTORY_SHADOW_LIFT=0.65"
 set "VICTORY_SHARPEN=0.55"
 
-rem --- Diagnostico D3D12 apagado por defecto para no perder 50-70% de FPS (usar =1 / =light para depurar) ---
-if not defined VICTORY_LOG set "VICTORY_LOG=info"
+rem --- Log en warn por defecto para no frenar el i7-2600 con prints en cmd (usar Medir_GPU_1050Ti.cmd para perfilar) ---
+if not defined VICTORY_LOG set "VICTORY_LOG=warn"
 if not defined VICTORY_D3D12_DEBUG set "VICTORY_D3D12_DEBUG=0"
 if not defined VICTORY_D3D12_DRED set "VICTORY_D3D12_DRED=0"
 
