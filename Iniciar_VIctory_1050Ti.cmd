@@ -86,8 +86,9 @@ set "VICTORY_RESIDENCY_LIMITED=1"
 
 rem --- Emulacion Pascal SM 6.6: Mesh Shader -> Compute + VS + Barycentric GS ---
 set "VICTORY_MESH_EXPANSION=1"
-set "VICTORY_MESH_EXPANSION_MB=48"
+set "VICTORY_MESH_EXPANSION_MB=64"
 set "VICTORY_MESH_BATCH=1"
+set "VICTORY_MESH_BATCH_EST_GROUPS=24"
 
 rem --- Salida nativa 1280x720 + Escala 3D 0.6 (768x432 multiplo exacto de 16, evita aspecto borroso/pintura; 0.5=640x360) ---
 set "VICTORY_OUTPUT=1280x720"
@@ -103,11 +104,11 @@ set "VICTORY_TEXTURE_KEEP=0"
 set "VICTORY_TEXTURE_ROOM_PERCENT=90"
 set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024"
 
-rem --- Control estricto de 16 GB RAM / WDDM Shared (<4 GB) sin sobrecargar CPU con ventanas en GPU ---
-set "VICTORY_CARD_BUFFERS_MB=128"
-set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+rem --- Control estricto de 16 GB RAM / WDDM Shared (<4 GB) + buffers calientes en GDDR5 (384 MB buffers + 128 MB memory) ---
+set "VICTORY_CARD_BUFFERS_MB=384"
+set "VICTORY_CARD_BUFFERS_MIN_KB=128"
 set "VICTORY_CARD_WINDOWS_MB=0"
-set "VICTORY_MEMORY_CARD_MB=0"
+set "VICTORY_MEMORY_CARD_MB=128"
 set "VICTORY_WINDOW_KB=512"
 set "VICTORY_WINDOW_TAILS=1"
 set "VICTORY_WINDOW_IDLE_MS=800"
@@ -163,6 +164,14 @@ set "VICTORY_THIN=1"
 set "VICTORY_THIN_THREADS=3"
 set "VICTORY_JOIN_PARTS=4"
 set "VICTORY_PORT_CONSTANTS=1"
+set "VICTORY_PORT_DESCRIPTORS=1"
+set "VICTORY_HEAP_SYNC_AT_SUBMIT=1"
+set "VICTORY_SKIP_PARABOLOID_SHADOWS=1"
+rem Opcionales para mas FPS extra (0 por defecto para mantener sombras de sol y pelo intactos):
+rem   VICTORY_SKIP_HAIR_SIM=constraints  (salta solver de fisica de pelo) o =all (salta todo el pelo)
+rem   VICTORY_SKIP_CASCADE_SHADOWS=1     (salta sombras solares en cascada)
+if not defined VICTORY_SKIP_HAIR_SIM set "VICTORY_SKIP_HAIR_SIM=0"
+if not defined VICTORY_SKIP_CASCADE_SHADOWS set "VICTORY_SKIP_CASCADE_SHADOWS=0"
 set "VICTORY_KBM_GTA=1"
 set "VICTORY_HELPER_PRIORITY=1"
 set "VICTORY_RAW_VIEW_CLAMP=1"

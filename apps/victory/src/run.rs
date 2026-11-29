@@ -167,6 +167,23 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        if victory_hle::port_descriptors::on() {
+            // SAFETY: the image stays mapped, nothing of it has run yet, and
+            // `marks_address()` points to a static `Marks` struct of `MARKS_LEN` bytes.
+            let results = unsafe {
+                victory_loader::descriptor_sites::apply(
+                    image.base(),
+                    size,
+                    victory_hle::port_descriptors::marks_address(),
+                    &victory_loader::descriptor_sites::SITES,
+                )
+            };
+            let patched = results
+                .iter()
+                .filter(|r| matches!(r, victory_loader::descriptor_sites::Hooked::Done))
+                .count();
+            victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

@@ -148,6 +148,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         copy: false,
                     }));
                 }
+                // Texture readbacks have no shadow holding title-layout bytes;
+                // refuse offload through an unrelated shadow for these intervals.
+                out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
+                    shadow: None,
+                    from,
+                    to,
+                    copy: false,
+                }));
                 for &i in &flight.order {
                     for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
                         out.push(Writer {
@@ -725,6 +733,9 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
+                    if !known_inflight_writers(written, &writers, src, src + len) {
+                        return Err("an in-flight source writer has no known identity");
+                    }
                     let from = holder(&writers, src, src + len)?;
                     held.insert((src, len), from.clone());
                     from
@@ -748,6 +759,9 @@ impl Host {
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
+                    if !known_inflight_writers(written, &writers, dst, dst + len) {
+                        return Err("an in-flight destination writer has no known identity");
+                    }
                     let to = holder(&writers, dst, dst + len)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
@@ -1330,5 +1344,53 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+}
+
+/// Do not infer a host shadow for an in-flight write without a known writer.
+/// `written` is the conservative union of in-flight writes; every intersection
+/// with `[from, to)` must be covered by a known writer interval.
+fn known_inflight_writers(
+    written: &[(usize, usize)],
+    writers: &[Writer],
+    from: usize,
+    to: usize,
+) -> bool {
+    if !touches(written, from, to) {
+        return true;
+    }
+    let mut covered = Vec::new();
+    join_ranges(
+        &mut covered,
+        writers.iter().filter_map(|w| {
+            let (a, b) = (w.from.max(from), w.to.min(to));
+            (a < b).then_some((a, b))
+        }),
+    );
+    written
+        .iter()
+        .filter_map(|&(a, b)| {
+            let (a, b) = (a.max(from), b.min(to));
+            (a < b).then_some((a, b))
+        })
+        .all(|(a, b)| covered.iter().any(|&(x, y)| x <= a && b <= y))
+}
+
+#[cfg(test)]
+mod inflight_writer_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_unidentified_inflight_writer_overlap() {
+        let written = vec![(0x1000, 0x2000)];
+        let known = vec![Writer {
+            shadow: None,
+            from: 0x1000,
+            to: 0x1800,
+            copy: false,
+        }];
+        assert!(!known_inflight_writers(&written, &known, 0x1000, 0x2000));
+        assert!(known_inflight_writers(&written, &known, 0x1000, 0x1800));
+        assert!(known_inflight_writers(&written, &known, 0x3000, 0x4000));
     }
 }
