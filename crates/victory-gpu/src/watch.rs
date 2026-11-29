@@ -2633,6 +2633,7 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                 }
+                crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }

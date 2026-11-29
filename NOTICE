@@ -26,6 +26,12 @@ Code taken from other forks:
   (`VICTORY_PLACED_NORMAL`), barrier coalescing (`VICTORY_JOIN_BARRIERS`), and
   idle RAM/VRAM trims are merged from VIctory-LITE v5 / v5.1 (incorporating
   work from trustno1-coder/VIctory-NVIDIA and Dathinel/victory-4gb).
+- Renderer Port #2 descriptor write-marking (`VICTORY_PORT_DESCRIPTORS`,
+  `crates/victory-loader/src/descriptor_sites.rs` and
+  `crates/victory-gpu/src/port_descriptors.rs`), early heap-sync rounds at
+  submit (`VICTORY_HEAP_SYNC_AT_SUBMIT`, `crates/victory-gpu/src/port_journal.rs`),
+  and `card_steps` in-flight writer guards are ported from upstream VIctory
+  and `VICTORY OPTIFANA FIXES` (GPL-3.0-or-later).
 
 Changes made in this repository are by robot00f, AI-assisted, and are listed in
 the commit history. No game files, keys, or extracted assets are included.

@@ -54,6 +54,59 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Optional GPU workload categories matched once from embedded shader names
+/// (zero per-draw cost and zero shader-cache invalidation).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PerfRole {
+    /// Local point/spot light paraboloid shadow meshlet culling (`CS_BatchCull*ParaboloidShadows*`).
+    /// Because `CS_BatchCullInitArgs` zeroes indirect draw counts beforehand, skipping
+    /// these dispatches cleanly turns paraboloid shadow mesh draws into 0-group GPU no-ops
+    /// while leaving sun Cascade Shadows intact.
+    ParaboloidShadowCull,
+    /// Sun cascade shadow mesh shaders (`MS_VS_CascadeShadows_*`).
+    CascadeShadowMesh,
+    /// Strand-hair physics constraint solvers (`CS_SolvePerVertConstraint`,
+    /// `CS_WavePerSplineConstraint`, `CS_SolvePerSplineConstraint`).
+    HairSimConstraint,
+    /// Other strand-hair pose/interpolation compute stages (`CS_InterpolateStrands`, etc.).
+    HairSimStage,
+}
+
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn perf_role(stage: &str, container: &[u8]) -> Option<PerfRole> {
+    match stage {
+        "compute" => {
+            if has_bytes(container, b"ParaboloidShadows") && has_bytes(container, b"CS_BatchCull") {
+                Some(PerfRole::ParaboloidShadowCull)
+            } else if has_bytes(container, b"CS_SolvePerVertConstraint")
+                || has_bytes(container, b"CS_WavePerSplineConstraint")
+                || has_bytes(container, b"CS_SolvePerSplineConstraint")
+            {
+                Some(PerfRole::HairSimConstraint)
+            } else if has_bytes(container, b"CS_InterpolateStrands")
+                || has_bytes(container, b"CS_InterpolateStrandStyle")
+                || has_bytes(container, b"CS_PreSkinSimNodes")
+                || has_bytes(container, b"CS_PreSkinSimGuides")
+                || has_bytes(container, b"CS_UpdatePosePosition")
+                || has_bytes(container, b"CS_EstimateStartPosition")
+                || has_bytes(container, b"CS_CachePrevPosition")
+                || has_bytes(container, b"CS_CachePrevVelocity")
+                || has_bytes(container, b"CS_RestoreSimVelocity")
+                || has_bytes(container, b"CS_VisHair_")
+            {
+                Some(PerfRole::HairSimStage)
+            } else {
+                None
+            }
+        }
+        "mesh" => has_bytes(container, b"MS_VS_CascadeShadows_").then_some(PerfRole::CascadeShadowMesh),
+        _ => None,
+    }
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -61,6 +114,8 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// Optional GPU performance skip category matched from container metadata.
+    pub(crate) perf: Option<PerfRole>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -127,6 +182,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
+                perf: perf_role(stage, bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -651,7 +707,66 @@ fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PerfSkipFlags {
+    paraboloid_shadows: bool,
+    cascade_shadows: bool,
+    hair_constraints: bool,
+    hair_all: bool,
+}
+
+#[cfg(windows)]
+fn perf_skip_flags() -> PerfSkipFlags {
+    static FLAGS: OnceLock<PerfSkipFlags> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let on = |key| std::env::var_os(key).is_some_and(|v| v == "1");
+        let hair = std::env::var("VICTORY_SKIP_HAIR_SIM")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let flags = PerfSkipFlags {
+            paraboloid_shadows: on("VICTORY_SKIP_PARABOLOID_SHADOWS"),
+            cascade_shadows: on("VICTORY_SKIP_CASCADE_SHADOWS"),
+            hair_constraints: matches!(hair.as_str(), "constraints" | "all" | "1"),
+            hair_all: hair == "all",
+        };
+        if flags.paraboloid_shadows || flags.cascade_shadows || flags.hair_constraints || flags.hair_all {
+            tracing::info!(
+                paraboloid_shadows = flags.paraboloid_shadows,
+                cascade_shadows = flags.cascade_shadows,
+                hair_constraints = flags.hair_constraints,
+                hair_all = flags.hair_all,
+                "GPU performance shader-role skips active"
+            );
+        }
+        flags
+    })
+}
+
+#[cfg(windows)]
+fn perf_role_skipped(role: PerfRole, flags: PerfSkipFlags) -> Option<&'static str> {
+    match role {
+        PerfRole::ParaboloidShadowCull if flags.paraboloid_shadows => Some("paraboloid-shadow-cull"),
+        PerfRole::CascadeShadowMesh if flags.cascade_shadows => Some("cascade-shadow-mesh"),
+        PerfRole::HairSimConstraint if flags.hair_constraints => Some("hair-sim-constraints"),
+        PerfRole::HairSimStage if flags.hair_all => Some("hair-sim-stage"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    let flags = perf_skip_flags();
+    if flags.paraboloid_shadows || flags.cascade_shadows || flags.hair_constraints || flags.hair_all {
+        if let Some(reason) = p
+            .shaders
+            .iter()
+            .filter_map(|s| s.perf.and_then(|r| perf_role_skipped(r, flags)))
+            .next()
+        {
+            return Some(reason);
+        }
+    }
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -1076,5 +1191,48 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[test]
+    fn perf_role_identifies_shadow_and_hair_containers() {
+        assert_eq!(
+            perf_role(
+                "compute",
+                b"DXBC...CS_BatchCullPreSkinnedMeshlets_ParaboloidShadows_b589f3cd_Wrapped"
+            ),
+            Some(PerfRole::ParaboloidShadowCull)
+        );
+        assert_eq!(
+            perf_role(
+                "compute",
+                b"DXBC...CS_BatchCullMeshlets_ParaboloidShadows_445ed429_Wrapped"
+            ),
+            Some(PerfRole::ParaboloidShadowCull)
+        );
+        assert_eq!(
+            perf_role(
+                "compute",
+                b"DXBC...CS_BatchCullPreSkinnedMeshlets_b589f3cd_Wrapped"
+            ),
+            None,
+            "main-camera meshlet culling must not match ParaboloidShadowCull"
+        );
+        assert_eq!(
+            perf_role("mesh", b"DXBC...MS_VS_CascadeShadows_draw_f6ce4799_Wrapped"),
+            Some(PerfRole::CascadeShadowMesh)
+        );
+        assert_eq!(
+            perf_role("compute", b"DXBC...CS_SolvePerVertConstraint_de9d2ad2_Wrapped"),
+            Some(PerfRole::HairSimConstraint)
+        );
+        assert_eq!(
+            perf_role("compute", b"DXBC...CS_InterpolateStrands_94d04887_Wrapped"),
+            Some(PerfRole::HairSimStage)
+        );
+        assert_eq!(
+            perf_role("pixel", b"DXBC...CS_BatchCullMeshlets_ParaboloidShadows"),
+            None,
+            "stage must match"
+        );
     }
 }

@@ -373,7 +373,21 @@ fn in_place_indirect(arguments: u64, kind: u32) {
     ranges.entry(arguments >> 20).or_default()[slot] += 1;
 }
 
+/// Expanded mesh-batch packing stats since the last periodic line:
+/// `[0]` flushed waves, `[1]` total draws executed inside batched waves.
+static MESH_BATCH_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 pub(crate) fn in_place_indirect_line(frames: f64) {
+    let [waves, batched] = [0, 1].map(|i| MESH_BATCH_STATS[i].swap(0, Ordering::Relaxed));
+    if waves > 0 {
+        tracing::info!(
+            "expanded mesh batching per frame: {:.1} waves, {:.1} draws ({:.1} draws/wave; est_groups={})",
+            waves as f64 / frames,
+            batched as f64 / frames,
+            batched as f64 / waves as f64,
+            mesh_packed_est_groups()
+        );
+    }
     let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {
         return;
@@ -4203,6 +4217,8 @@ impl State {
         if batch.pending.is_empty() {
             return;
         }
+        MESH_BATCH_STATS[0].fetch_add(1, Ordering::Relaxed);
+        MESH_BATCH_STATS[1].fetch_add(batch.pending.len() as u64, Ordering::Relaxed);
         let commands = mesh_indirect();
         let saved_pipeline = self.pipeline;
         let saved_graphics = std::mem::take(&mut self.graphics);
@@ -4211,6 +4227,14 @@ impl State {
         let saved_topology = self.topology;
         let saved_topology_set = self.topology_set;
         let l = &list.list;
+        // Expanded mesh vertices always rasterise as triangle lists; set once
+        // for the whole wave instead of repeating for every draw in the batch.
+        // SAFETY: an open graphics command list.
+        unsafe {
+            l.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+        }
         for item in batch.pending {
             self.pipeline = item.pipeline.as_raw() as usize;
             self.graphics = item.graphics;
@@ -4245,9 +4269,6 @@ impl State {
                 self.mesh_scissor(list, true);
                 // SAFETY: `batch.scratch` is shader-readable and each slice fits the draw's groups.
                 unsafe {
-                    l.IASetPrimitiveTopology(
-                        windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                    );
                     match &item.work {
                         PendingRasterWork::Direct(groups) => {
                             l.SetGraphicsRootShaderResourceView(item.srv_slot, item.scratch_gpu);
@@ -5129,9 +5150,7 @@ impl State {
                     .ok()
                     .filter(|&b| b > 0)
             {
-                let est = (u64::from(mesh.group_bytes) * 192)
-                    .max(512 << 10)
-                    .min(commands.bytes);
+                let est = mesh_packed_estimate_bytes(mesh.group_bytes, commands.bytes);
                 if self
                     .mesh_batch
                     .as_ref()
@@ -5471,6 +5490,33 @@ mod thread_tests {
 fn mesh_batch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// Conservative per-draw group estimate used on the CPU to decide when to
+/// flush a `PackedIndirect` expanded-mesh wave (`VICTORY_MESH_BATCH_EST_GROUPS`,
+/// default `24`). Real indirect mesh draws average ~5 groups, so `24` retains a
+/// ~5x safety margin while avoiding premature `UAV -> SRV` pipeline flushes on
+/// wide GBuffer meshes (`15–32 KiB/group`), where the old `192`-group heuristic
+/// flushed every 3–7 draws.
+fn mesh_packed_est_groups() -> u64 {
+    static GROUPS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GROUPS.get_or_init(|| {
+        std::env::var("VICTORY_MESH_BATCH_EST_GROUPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(24)
+            .clamp(1, 256)
+    })
+}
+
+fn mesh_packed_estimate_bytes_for(group_bytes: u32, capacity: u64, est_groups: u64) -> u64 {
+    (u64::from(group_bytes).saturating_mul(est_groups))
+        .max(128 << 10)
+        .min(capacity)
+}
+
+fn mesh_packed_estimate_bytes(group_bytes: u32, capacity: u64) -> u64 {
+    mesh_packed_estimate_bytes_for(group_bytes, capacity, mesh_packed_est_groups())
 }
 
 /// Slice size for one batched indirect expanded mesh draw.
@@ -6117,6 +6163,17 @@ mod record_hash_tests {
         assert_eq!(super::choose_texture_span(fixed, 2001, true, 8, 24, 2000), std::time::Duration::from_millis(24));
         let short = std::time::Duration::from_millis(4);
         assert_eq!(super::choose_texture_span(short, 3000, true, 8, 24, 2000), short);
+    }
+
+    #[test]
+    fn packed_mesh_wave_estimate_packs_wide_gbuffer_draws() {
+        let cap = 32 << 20;
+        // Wide GBuffer mesh (15 KiB/group): 24-group estimate = 360 KiB (~91 draws/wave vs 7 before).
+        assert_eq!(super::mesh_packed_estimate_bytes_for(15_360, cap, 24), 368_640);
+        // Tiny shadow mesh (3 KiB/group): floored at 128 KiB so wave size stays bounded.
+        assert_eq!(super::mesh_packed_estimate_bytes_for(3_072, cap, 24), 128 << 10);
+        // Always capped to scratch capacity.
+        assert_eq!(super::mesh_packed_estimate_bytes_for(65_536, 256 << 10, 24), 256 << 10);
     }
 }
 
