@@ -124,6 +124,27 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
+    // ALIEN: explicit placeholder reservations also
+    // require PAGE_NOACCESS.
+    let host_placeholder =
+        kind & MEM_RESERVE_PLACEHOLDER != 0;
+
+    if host_placeholder {
+        protect = PAGE_NOACCESS;
+    }
+
+    tracing::info!(
+        wine = on_wine(),
+        size,
+        kind = format_args!("{kind:#x}"),
+        flags = format_args!("{flags:#x}"),
+        protect = format_args!("{protect:#x}"),
+        lowest = format_args!("{lowest:#x}"),
+        highest = format_args!("{highest:#x}"),
+        alignment = requirements.Alignment,
+        "[ALIEN-XMEM] reservation request"
+    );
+
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
@@ -178,7 +199,7 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    if !at.is_null() && !placeholder {
+    if !at.is_null() && !host_placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
     // Write-combined: memory the title's CPU writes and does not read.
