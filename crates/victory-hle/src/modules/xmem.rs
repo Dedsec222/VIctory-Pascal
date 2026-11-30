@@ -177,6 +177,37 @@ pub extern "system" fn XMemVirtualAlloc(
         )
     };
 
+    // ALIEN V3: probe actual Wine placeholder operations once, then try
+    // fixed-address reservations without extended address requirements.
+    if at.is_null() && on_wine() && constrained && host_placeholder
+        && kind & MEM_COMMIT == 0
+    {
+        alien_placeholder_probe();
+        let alignment = requirements.Alignment.max(65536);
+        let mut start = lowest.max(0x1_0000_0000);
+        // Low-address requests must remain below 4 GiB.
+        if highest <= u32::MAX as usize { start = lowest.max(0x1000_0000); }
+        start = start.saturating_add(alignment - 1) & !(alignment - 1);
+        let step = size.max(0x1000_0000).saturating_add(alignment - 1) & !(alignment - 1);
+        for _ in 0..32 {
+            if !start.checked_add(size.saturating_sub(1)).is_some_and(|end| end <= highest) { break; }
+            let candidate = unsafe {
+                VirtualAlloc2(GetCurrentProcess(), start as *const c_void, size,
+                    kind, PAGE_NOACCESS, std::ptr::null_mut(), 0)
+            };
+            if candidate as usize == start {
+                at = candidate;
+                tracing::info!(start, size, "[ALIEN-V3] fixed placeholder reserved");
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if !candidate.is_null() { unsafe { VirtualFree(candidate, 0, MEM_RELEASE); } }
+            tracing::warn!(start, size, %error, "[ALIEN-V3] fixed placeholder refused");
+            let Some(next) = start.checked_add(step) else { break; };
+            start = next;
+        }
+    }
+
     // ALIEN V2: Wine placeholder reservation recovery.
     // Preserve the requested size and guest address limits.
     if at.is_null()
@@ -271,6 +302,59 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+
+// A small independent capability probe. Never substitute ordinary reservations
+// for placeholders: later MapViewOfFile3 replacement requires real placeholders.
+fn alien_placeholder_probe() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        const N: usize = 65536;
+        let process = GetCurrentProcess();
+        let p = VirtualAlloc2(process, std::ptr::null(), 2 * N,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+            std::ptr::null_mut(), 0);
+        let error = std::io::Error::last_os_error();
+        tracing::info!(ok = !p.is_null(), %error, "[ALIEN-V3] small placeholder probe");
+        let ordinary = VirtualAlloc(std::ptr::null(), 2 * N, MEM_RESERVE, PAGE_NOACCESS);
+        tracing::info!(ok = !ordinary.is_null(), "[ALIEN-V3] ordinary reserve control");
+        if !ordinary.is_null() { VirtualFree(ordinary, 0, MEM_RELEASE); }
+        if p.is_null() { return; }
+        let split = VirtualFree(p, N, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0;
+        let error = std::io::Error::last_os_error();
+        tracing::info!(split, %error, "[ALIEN-V3] placeholder split probe");
+        if !split { VirtualFree(p, 0, MEM_RELEASE); return; }
+        let q = p.cast::<u8>().add(N).cast::<c_void>();
+        let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+            PAGE_READWRITE | SEC_COMMIT, 0, N as u32, std::ptr::null());
+        if !section.is_null() {
+            let a = MapViewOfFile3(section, process, p, 0, N,
+                MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
+            let ea = std::io::Error::last_os_error();
+            let b = MapViewOfFile3(section, process, q, 0, N,
+                MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
+            let eb = std::io::Error::last_os_error();
+            let mapped_a = a.Value == p;
+            let mapped_b = b.Value == q;
+            let alias = if mapped_a && mapped_b {
+                p.cast::<u32>().write_volatile(0x414c4945);
+                q.cast::<u32>().read_volatile() == 0x414c4945
+            } else { false };
+            tracing::info!(mapped_a, mapped_b, alias, %ea, %eb, "[ALIEN-V3] physical alias probe");
+            for view in [a, b] {
+                if !view.Value.is_null() {
+                    let ok = UnmapViewOfFile2(process, view, MEM_PRESERVE_PLACEHOLDER) != 0;
+                    tracing::info!(ok, "[ALIEN-V3] preserve placeholder unmap");
+                }
+            }
+            CloseHandle(section);
+        } else {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "[ALIEN-V3] section creation failed");
+        }
+        VirtualFree(p, 0, MEM_RELEASE);
+        VirtualFree(q, 0, MEM_RELEASE);
+    });
 }
 
 /// What the title asks its memory to be (the console's protection, with the
