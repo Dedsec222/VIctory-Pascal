@@ -161,7 +161,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -176,6 +176,63 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+
+    // ALIEN V2: Wine placeholder reservation recovery.
+    // Preserve the requested size and guest address limits.
+    if at.is_null()
+        && on_wine()
+        && constrained
+        && kind & MEM_RESERVE_PLACEHOLDER != 0
+        && kind & MEM_COMMIT == 0
+    {
+        tracing::warn!(
+            size,
+            "[ALIEN-V2] Retrying placeholder without extended parameters"
+        );
+
+        let candidate = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                size,
+                kind,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+
+        if !candidate.is_null() {
+            let start = candidate as usize;
+            let valid = start >= lowest
+                && start.checked_add(size.saturating_sub(1))
+                    .is_some_and(|end| end <= highest)
+                && (requirements.Alignment == 0
+                    || start % requirements.Alignment == 0);
+
+            if valid {
+                at = candidate;
+                tracing::info!(
+                    address = format_args!("{at:p}"),
+                    size,
+                    "[ALIEN-V2] Placeholder reservation recovered"
+                );
+            } else {
+                unsafe {
+                    VirtualFree(candidate, 0, MEM_RELEASE);
+                }
+                tracing::warn!(
+                    "[ALIEN-V2] Reservation outside guest address constraints"
+                );
+            }
+        } else {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "[ALIEN-V2] Wine placeholder retry failed"
+            );
+        }
+    }
+
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
