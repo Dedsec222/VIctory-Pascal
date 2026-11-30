@@ -208,6 +208,41 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     }
 
+    // ALIEN V4: Wine rejects some extended-parameter committed allocations.
+    // Preserve write-watch, protection, size and console alignment.
+    if at.is_null() && on_wine() && constrained && !host_placeholder
+        && kind & (MEM_RESERVE | MEM_COMMIT) == (MEM_RESERVE | MEM_COMMIT)
+    {
+        let alignment = requirements.Alignment.max(65536);
+        let mut start = if highest <= u32::MAX as usize {
+            lowest.max(0x1000_0000)
+        } else {
+            lowest.max(0x1_0000_0000)
+        };
+        start = start.saturating_add(alignment - 1) & !(alignment - 1);
+        let step = size.max(0x1000_0000).saturating_add(alignment - 1) & !(alignment - 1);
+        for _ in 0..128 {
+            if !start.checked_add(size.saturating_sub(1)).is_some_and(|end| end <= highest) { break; }
+            let candidate = unsafe {
+                VirtualAlloc(start as *const c_void, size, kind, protect)
+            };
+            if candidate as usize == start {
+                at = candidate;
+                tracing::info!(start, size, kind, "[ALIEN-V4] aligned committed allocation recovered");
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if !candidate.is_null() { unsafe { VirtualFree(candidate, 0, MEM_RELEASE); } }
+            tracing::debug!(start, size, %error, "[ALIEN-V4] fixed commit refused");
+            if matches!(error.raw_os_error(), Some(8 | 14 | 87 | 1455)) {
+                tracing::warn!(start, size, %error, "[ALIEN-V4] committed allocation rejected");
+                break;
+            }
+            let Some(next) = start.checked_add(step) else { break; };
+            start = next;
+        }
+    }
+
     // ALIEN V2: Wine placeholder reservation recovery.
     // Preserve the requested size and guest address limits.
     if at.is_null()
